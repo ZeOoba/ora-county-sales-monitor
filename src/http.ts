@@ -1,0 +1,91 @@
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+
+export type Waiter = () => Promise<void>;
+
+export async function getText(url: string, wait: Waiter, encoding = "utf-8", timeoutMs = 60_000): Promise<string> {
+  await wait();
+  const res = await fetch(url, {
+    headers: { "User-Agent": UA, Accept: "*/*" },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText} — ${url.slice(0, 160)}`);
+  const buf = await res.arrayBuffer();
+  return new TextDecoder(encoding).decode(buf);
+}
+
+/** ArcGIS REST /query with offset paging. Throws on any ArcGIS error body — never silently returns []. */
+export async function arcgisQuery(
+  layerUrl: string,
+  params: Record<string, string>,
+  wait: Waiter,
+  pageSize: number,
+): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const qs = new URLSearchParams({
+      returnGeometry: "false",
+      f: "json",
+      resultRecordCount: String(pageSize),
+      resultOffset: String(offset),
+      ...params,
+    });
+    const body = JSON.parse(await getText(`${layerUrl}/query?${qs}`, wait)) as {
+      error?: { message?: string };
+      features?: { attributes: Record<string, unknown> }[];
+      exceededTransferLimit?: boolean;
+    };
+    if (body.error) throw new Error(`ArcGIS error: ${body.error.message ?? JSON.stringify(body.error)} — ${layerUrl}`);
+    const feats = body.features ?? [];
+    out.push(...feats.map((f) => f.attributes));
+    if (feats.length < pageSize && !body.exceededTransferLimit) break;
+    if (offset > 50_000) throw new Error(`Paging runaway on ${layerUrl}`);
+  }
+  return out;
+}
+
+/** RFC 4180 CSV parser (quoted fields, embedded commas/newlines, "" escapes). */
+export function parseCsv(text: string): Record<string, string>[] {
+  const rows: string[][] = [];
+  let field = "";
+  let row: string[] = [];
+  let inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQ) {
+      if (c === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else inQ = false;
+      } else field += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ",") {
+      row.push(field);
+      field = "";
+    } else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(field);
+      field = "";
+      if (row.length > 1 || row[0] !== "") rows.push(row);
+      row = [];
+    } else field += c;
+  }
+  if (field !== "" || row.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  const [hdr, ...data] = rows;
+  if (!hdr) return [];
+  return data.map((r) => Object.fromEntries(hdr.map((h, j) => [h.trim(), r[j] ?? ""])));
+}
+
+export function num(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = typeof v === "number" ? v : Number(String(v).replace(/[$,\s]/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+export function str(v: unknown): string {
+  return v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim();
+}
