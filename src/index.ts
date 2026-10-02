@@ -73,6 +73,8 @@ const comps = worker.database("countySalesComps", {
       "Use Code": Schema.richText(),
       "Use Description": Schema.richText(),
       "Validity Code": Schema.richText(),
+      "Convey Number": Schema.richText(),
+      "Instrument Type": Schema.richText(),
       "Assessed Value": Schema.number("dollar"),
       "Parcel Count": Schema.number(),
       Flags: Schema.multiSelect(opt(ALL_FLAGS)),
@@ -148,18 +150,50 @@ export function medianBasis(txns: Transaction[]): { clean: Transaction[]; review
   return { clean, reviewN: withPsf.length - clean.length };
 }
 
+/**
+ * A deed group can replace rows the worker emitted earlier as singles (the old buyer-name inference
+ * missed a grouping the deed number later proved). Same parcel + date + price, now inside a group, is the
+ * same sale: delete the stale single and carry its earliest First Seen to the group key so the regroup is
+ * not mistaken for a late-posted deed. Only keys already in `seen` (written by this worker) are touched;
+ * a parcel that merely re-sold on another date is history and is never deleted.
+ */
+export function adoptSuperseded(county: string, t: Transaction, seen: Record<string, string>): string[] {
+  if (!t.memberParcels || t.memberParcels.length < 2) return [];
+  const groupKey = transactionKey(county, t);
+  const stale = t.memberParcels
+    .map((p) => `${county}|${p}|${t.saleDate}|${t.price ?? "null"}`)
+    .filter((k) => k !== groupKey && k in seen);
+  if (!stale.length) return [];
+  if (!(groupKey in seen)) seen[groupKey] = stale.map((k) => seen[k]).sort()[0];
+  for (const k of stale) delete seen[k];
+  return stale;
+}
+
+// A cycle calls processCounty up to three times per county (comps pages + coverage). Executes that share a
+// process reuse one pull; a fresh process simply pulls again. Keyed by window start, so it never crosses days.
+const PULL_TTL_MS = 15 * 60_000;
+const pullMemo = new Map<string, { at: number; p: Promise<{ txns: Transaction[]; meta: PullMeta }> }>();
+
 /** Pull + process one county. Pure apart from the network; exported for the local harness. */
 export async function processCounty(
   c: CountyAdapter,
   windowStart: string,
   waiter: () => Promise<void>,
 ): Promise<{ txns: Transaction[]; meta: PullMeta }> {
-  const { rows, meta } = await c.pull(windowStart, waiter);
-  const txns = rollUp(rows)
-    .map(classify)
-    .filter((t): t is Transaction => t !== null)
-    .sort((a, b) => transactionKey(c.county, a).localeCompare(transactionKey(c.county, b)));
-  return { txns, meta };
+  const memoKey = `${c.county}|${windowStart}`;
+  const hit = pullMemo.get(memoKey);
+  if (hit && Date.now() - hit.at < PULL_TTL_MS) return hit.p;
+  const p = (async () => {
+    const { rows, meta } = await c.pull(windowStart, waiter);
+    const txns = rollUp(rows)
+      .map(classify)
+      .filter((t): t is Transaction => t !== null)
+      .sort((a, b) => transactionKey(c.county, a).localeCompare(transactionKey(c.county, b)));
+    return { txns, meta };
+  })();
+  pullMemo.set(memoKey, { at: Date.now(), p });
+  p.catch(() => pullMemo.delete(memoKey)); // never cache a failure
+  return p;
 }
 
 function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string) {
@@ -191,6 +225,8 @@ function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: stri
       "Use Code": rt(t.useCode),
       "Use Description": rt(t.useDescription),
       "Validity Code": rt(t.validityCode),
+      "Convey Number": rt(t.conveyNumber ?? ""),
+      "Instrument Type": rt(t.instrument),
       "Assessed Value": n(t.assessed),
       "Parcel Count": Builder.number(t.parcelCount),
       Flags: ALL_FLAGS.filter((f) => flags.includes(f)).length
@@ -259,7 +295,7 @@ worker.sync("countySalesSync", {
     const today = st.cycle?.date ?? new Date().toISOString().slice(0, 10);
     const cyc: CycleState = st.cycle ?? { date: today, countyIdx: 0, page: 0 };
     const windowStart = isoDaysAgo(today, LOOKBACK_DAYS);
-    const changes: ReturnType<typeof compUpsert>[] = [];
+    const changes: (ReturnType<typeof compUpsert> | { type: "delete"; key: string })[] = [];
 
     if (cyc.countyIdx < COUNTIES.length) {
       const c = COUNTIES[cyc.countyIdx];
@@ -267,7 +303,10 @@ worker.sync("countySalesSync", {
       try {
         const { txns } = await processCounty(c, windowStart, wait);
         const slice = txns.slice(cyc.page * PAGE, (cyc.page + 1) * PAGE);
-        for (const t of slice) changes.push(compUpsert(c, t, st, today));
+        for (const t of slice) {
+          for (const key of adoptSuperseded(c.county, t, st.seen)) changes.push({ type: "delete", key });
+          changes.push(compUpsert(c, t, st, today));
+        }
         const done = (cyc.page + 1) * PAGE >= txns.length;
         next = done ? { ...cyc, countyIdx: cyc.countyIdx + 1, page: 0 } : { ...cyc, page: cyc.page + 1 };
       } catch (err) {

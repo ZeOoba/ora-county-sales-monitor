@@ -66,6 +66,12 @@ export interface ParcelSale {
   source: string;
   /** County-side entry date where published (Polk initial_entry_date). */
   entryDate?: string;
+  /** Deed number where the county publishes it (Franklin ConveyNumber). Groups a multi-parcel deed for real. */
+  conveyNumber?: string;
+  /** Parcel count the county publishes for the whole deed (Franklin ParcelCount). */
+  publishedParcelCount?: number;
+  /** seller is the previous owner on the parcel, inferred from transfer history; not a published grantor. */
+  sellerInferred?: boolean;
 }
 
 export interface Transaction extends ParcelSale {
@@ -132,32 +138,44 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
       out.push(base(r, 1, false));
       continue;
     }
-    const k = `${r.saleDate}|${r.price}|${normalizeName(r.buyer).toUpperCase()}`;
+    // A published deed number is a real group key; otherwise infer on (date, price, buyer).
+    const k = r.conveyNumber
+      ? `C|${r.saleDate}|${r.conveyNumber}`
+      : `${r.saleDate}|${r.price}|${normalizeName(r.buyer).toUpperCase()}`;
     const g = groups.get(k);
     if (g) g.push(r);
     else groups.set(k, [r]);
   }
   for (const g of groups.values()) {
+    const published = g[0].conveyNumber ? g[0].publishedParcelCount ?? g.length : g.length;
+    if (g.length === 1 && published > 1) {
+      // The deed covers more parcels than this feed holds, so its price is a multi-parcel total and this
+      // parcel's SF is a fraction of it. Surface that instead of publishing an overstated $/SF (G3).
+      // Assessed value is this parcel's only, so the price/assessed ratio test would be meaningless too.
+      out.push(base({ ...g[0], bldgSf: null, assessed: null, memberSfComplete: false, sfSource: "none" }, published, false));
+      continue;
+    }
     if (g.length === 1) {
       out.push(base(g[0], 1, false));
       continue;
     }
     g.sort((a, b) => a.parcelId.localeCompare(b.parcelId));
-    const sfKnown = g.every((x) => x.bldgSf !== null);
+    const sfKnown = g.every((x) => x.bldgSf !== null) && g.length >= published;
     const sf = sfKnown ? g.reduce((s, x) => s + (x.bldgSf ?? 0), 0) : null;
     const lead = g[0];
+    const complete = g.length >= published;
     out.push(
       base(
         {
           ...lead,
           bldgSf: sf,
-          assessed: g.every((x) => x.assessed !== null) ? g.reduce((s, x) => s + (x.assessed ?? 0), 0) : null,
+          assessed: complete && g.every((x) => x.assessed !== null) ? g.reduce((s, x) => s + (x.assessed ?? 0), 0) : null,
           memberParcels: g.map((x) => x.parcelId),
           memberSfComplete: sfKnown,
           sfSource: sfKnown ? lead.sfSource : "none",
         },
-        g.length,
-        true,
+        Math.max(g.length, published),
+        !lead.conveyNumber,
       ),
     );
   }
@@ -179,7 +197,8 @@ export function classify(t: Transaction): Transaction | null {
 
   const price = t.price;
   if (price === null || price < NOMINAL_PRICE) flags.add("NONARMS");
-  if (sharesStem(t.buyer, t.seller)) flags.add("NONARMS");
+  // An inferred prior owner is not a published grantor; it never drives NONARMS (unratified behavior change).
+  if (!t.sellerInferred && sharesStem(t.buyer, t.seller)) flags.add("NONARMS");
   if (t.nonArmsSignal) flags.add("NONARMS");
   // Ratio test alone is weak evidence: stale assessed values (G8) trip it on genuine high-value sales.
   // A real-priced row whose ONLY non-arm's-length signal is the ratio band gets RATIO-REVIEW instead of

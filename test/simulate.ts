@@ -17,7 +17,7 @@ async function cycle(key: string, state: unknown) {
   for (;;) {
     const r = (await worker.run(key, { state }, { concreteOutput: true })) as Result;
     calls++;
-    assert.ok(r.changes.length <= 100, `batch of ${r.changes.length} > 100`);
+    assert.ok(r.changes.filter((c) => c.type !== "delete").length <= 100, `batch of ${r.changes.length} > 100`);
     all.push(...r.changes);
     state = r.nextUserContext;
     if (!r.hasMore) break;
@@ -29,9 +29,9 @@ async function cycle(key: string, state: unknown) {
 
 const t0 = Date.now();
 const c1 = await cycle("countySalesSync", undefined);
-const keys = c1.all.map((c) => c.key);
+const keys = c1.all.filter((c) => c.type !== "delete").map((c) => c.key);
 assert.equal(new Set(keys).size, keys.length, "duplicate comp keys within a cycle");
-for (const c of c1.all) assert.equal(txt(c.properties["Comp Key"]), c.key, "key ≠ Comp Key property");
+for (const c of c1.all.filter((c) => c.type !== "delete")) assert.equal(txt(c.properties["Comp Key"]), c.key, "key ≠ Comp Key property");
 
 const byCounty = new Map<string, Change[]>();
 for (const c of c1.all) {

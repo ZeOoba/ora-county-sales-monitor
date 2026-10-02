@@ -6,7 +6,7 @@
   "scripts": {
     "build": "tsc",
     "check": "tsc --noEmit",
-    "test": "tsx --test test/rules.test.ts",
+    "test": "tsx --test test/rules.test.ts test/transfer.test.ts",
     "simulate": "tsx test/simulate.ts"
   },
   "engines": {

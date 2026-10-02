@@ -1,0 +1,231 @@
+/**
+ * Franklin County Auditor "Tax Accounting" Transfer*.txt ingest (county-endpoints.md, Franklin section).
+ *
+ * The monthly bulk drop ships inside Tab-Delimited.zip (~121 MB; the three Transfer entries are ~41 MB
+ * compressed). The server honours HTTP Range, so we read the zip's central directory from the last 64 KB,
+ * range-fetch only the Transfer entries, stream-inflate them and keep ONLY the rows for the parcels the
+ * GIS pull already returned. Nothing larger than one network chunk plus the filtered rows is held.
+ *
+ * Facts verified live 2026-10-02 (see memory project_county_sales_monitor_worker_decisions_2026-10-02):
+ *  - Columns: Parcel Id, SaleDate, ConveyNumber, SaleAmount, ParcelCount, OwnerName1, OwnerName2,
+ *    TransferType, InstrumentType, ExemptType, SaleType, IsValid.
+ *  - OwnerName1/2 is the GRANTEE. There is no grantor column; a seller can only be INFERRED as the
+ *    previous grantee on the same parcel.
+ *  - SaleAmount is the deed total repeated on every parcel row of the deed; ParcelCount is the deed's
+ *    full parcel count; ConveyNumber groups the deed.
+ *  - IsValid is NOT an arm's-length signal (county-endpoints.md 2026-09-18 correction). Never read.
+ *  - The drop lags the GIS layer by about a month: unmatched GIS sales dated on/after the folder date are
+ *    expected, not an error.
+ * Pure parsing/enrichment functions live here so they can be unit-tested without the network.
+ */
+import type { ParcelSale } from "./rules.js";
+
+export const AUDITOR_ROOT = "https://apps.franklincountyauditor.com/Outside_User_Files";
+
+export interface ZipEntry {
+  name: string;
+  headerOffset: number;
+  compSize: number;
+  uncompSize: number;
+  method: number;
+}
+
+export interface TransferRow {
+  iso: string; // sale date, YYYY-MM-DD
+  amount: number;
+  convey: string;
+  parcelCount: number;
+  owner1: string;
+  owner2: string;
+  instrument: string;
+}
+
+export type TransferIndex = Map<string, TransferRow[]>;
+
+/** Tax-file id '"010-104049-00"' → GIS id '010-104049' (strip quotes, first 10 chars). */
+export function parcel10(taxId: string): string {
+  return taxId.replace(/"/g, "").trim().slice(0, 10);
+}
+
+/** Parse the zip End-Of-Central-Directory + central directory from the tail of the file. */
+export function parseZipDirectory(tail: Uint8Array, totalSize: number): Map<string, ZipEntry> {
+  const dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  let eocd = -1;
+  for (let i = tail.length - 22; i >= 0; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("zip: end-of-central-directory not found in tail");
+  const count = dv.getUint16(eocd + 10, true);
+  const cdSize = dv.getUint32(eocd + 12, true);
+  const cdOffset = dv.getUint32(eocd + 16, true);
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff) throw new Error("zip64 not supported");
+  let p = tail.length - (totalSize - cdOffset);
+  if (p < 0) throw new Error("zip: central directory outside fetched tail");
+  const out = new Map<string, ZipEntry>();
+  for (let n = 0; n < count; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) throw new Error("zip: bad central directory signature");
+    const method = dv.getUint16(p + 10, true);
+    const compSize = dv.getUint32(p + 20, true);
+    const uncompSize = dv.getUint32(p + 24, true);
+    const fl = dv.getUint16(p + 28, true);
+    const el = dv.getUint16(p + 30, true);
+    const cl = dv.getUint16(p + 32, true);
+    const headerOffset = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(tail.subarray(p + 46, p + 46 + fl));
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff) throw new Error(`zip64 entry ${name} not supported`);
+    out.set(name, { name, headerOffset, compSize, uncompSize, method });
+    p += 46 + fl + el + cl;
+  }
+  return out;
+}
+
+export const isTransferEntry = (name: string) => /^Transfer[^/\\]*\.txt$/i.test(name);
+
+/** Newest "YYYY-MM-DD Tax Accounting" folder in a year's directory listing, or null. */
+export function newestTaxAccountingFolder(listingHtml: string, year: number): { date: string; url: string } | null {
+  const re = /HREF="([^"]*\/(\d{4}-\d{2}-\d{2})%20Tax%20Accounting\/)"/gi;
+  let best: { date: string; path: string } | null = null;
+  for (const m of listingHtml.matchAll(re)) {
+    if (!best || m[2] > best.date) best = { date: m[2], path: m[1] };
+  }
+  return best ? { date: best.date, url: `https://apps.franklincountyauditor.com${best.path}` } : null;
+}
+
+const unquote = (s: string) => {
+  const t = s.trim();
+  return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
+};
+
+/**
+ * Incremental scanner for the tab-delimited text: feed decoded chunks, it keeps only rows whose parcel is
+ * in `wanted`. Lines with the wrong column count are counted, never silently dropped.
+ */
+export class TransferScanner {
+  readonly index: TransferIndex = new Map();
+  rows = 0;
+  badLines = 0;
+  maxIso = "";
+  private carry = "";
+  private cols: Record<string, number> | null = null;
+
+  constructor(private readonly wanted: Set<string>) {}
+
+  /** Each Transfer*.txt carries its own header row; call before feeding the next file. */
+  startFile(): void {
+    this.cols = null;
+    this.carry = "";
+  }
+
+  push(chunk: string): void {
+    const text = this.carry + chunk;
+    const lines = text.split("\n");
+    this.carry = lines.pop() ?? "";
+    for (const line of lines) this.line(line);
+  }
+
+  finish(): void {
+    if (this.carry) this.line(this.carry);
+    this.carry = "";
+  }
+
+  private line(raw: string): void {
+    const line = raw.replace(/\r$/, "").replace(/^﻿/, "");
+    if (!line) return;
+    if (!this.cols) {
+      const f = line.split("\t");
+      const need = ["Parcel Id", "SaleDate", "ConveyNumber", "SaleAmount", "ParcelCount", "OwnerName1", "OwnerName2", "InstrumentType"];
+      const cols: Record<string, number> = {};
+      f.forEach((h, i) => (cols[unquote(h)] = i));
+      const missing = need.filter((h) => cols[h] === undefined);
+      if (missing.length) throw new Error(`Transfer header missing columns: ${missing.join(", ")}`);
+      this.cols = cols;
+      this.width = f.length;
+      return;
+    }
+    this.rows++;
+    // Fast path: ~99% of the 194 MB belongs to other parcels. The parcel id is the first field, so test it
+    // before paying for a split. Malformed-line accounting therefore covers lines for wanted parcels only
+    // (the only ones that can affect output).
+    const pid = line.charCodeAt(0) === 34 ? line.slice(1, 11) : line.slice(0, 10);
+    if (!this.wanted.has(pid)) return;
+    const f = line.split("\t");
+    if (f.length !== this.width) {
+      this.badLines++;
+      return;
+    }
+    const c = this.cols;
+    const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(unquote(f[c.SaleDate]));
+    const iso = m ? `${m[3]}-${m[1]}-${m[2]}` : "";
+    const ms = m ? Date.parse(`${iso}T00:00:00Z`) : NaN;
+    if (!m || Number.isNaN(ms) || new Date(ms).toISOString().slice(0, 10) !== iso) {
+      this.badLines++; // not a real calendar date (e.g. 13/45/2021) — counted, never trusted
+      return;
+    }
+    if (iso > this.maxIso) this.maxIso = iso;
+    const amount = Number(unquote(f[c.SaleAmount]));
+    const pc = Number(unquote(f[c.ParcelCount]));
+    const row: TransferRow = {
+      iso,
+      amount: Number.isFinite(amount) ? amount : 0,
+      convey: unquote(f[c.ConveyNumber]),
+      parcelCount: Number.isFinite(pc) && pc > 0 ? pc : 1,
+      owner1: unquote(f[c.OwnerName1]),
+      owner2: unquote(f[c.OwnerName2]),
+      instrument: unquote(f[c.InstrumentType]),
+    };
+    const list = this.index.get(pid);
+    if (list) list.push(row);
+    else this.index.set(pid, [row]);
+  }
+
+  private width = 0;
+}
+
+export interface EnrichStats {
+  matched: number;
+  unmatchedLag: number; // sale dated on/after the folder date: expected (bulk drop lags the GIS layer)
+  unmatchedUnexpected: number; // dated before the folder date yet absent: a real join problem
+  sellerInferred: number;
+  total: number;
+}
+
+export function priorOwner(hist: TransferRow[], match: TransferRow): string | null {
+  const before = hist
+    .filter((h) => h.iso < match.iso && h.owner1)
+    .sort((a, b) => a.iso.localeCompare(b.iso));
+  const p = before.at(-1);
+  if (!p) return null;
+  return p.owner2 ? `${p.owner1} / ${p.owner2}` : p.owner1;
+}
+
+/**
+ * Attach deed signals to GIS sale rows (mutates). Match key = parcel + sale date + price (the GIS layer
+ * carries only the last sale, so date alone could hit a different deed on the same day).
+ */
+export function enrichFranklin(rows: ParcelSale[], idx: TransferIndex, folderDate: string): EnrichStats {
+  const st: EnrichStats = { matched: 0, unmatchedLag: 0, unmatchedUnexpected: 0, sellerInferred: 0, total: rows.length };
+  for (const r of rows) {
+    const hist = idx.get(r.parcelId) ?? [];
+    const same = hist.filter((h) => h.iso === r.saleDate && (r.price === null || Math.abs(h.amount - r.price) < 1));
+    const m = same[0];
+    if (!m) {
+      if (r.saleDate >= folderDate) st.unmatchedLag++;
+      else st.unmatchedUnexpected++;
+      continue;
+    }
+    st.matched++;
+    if (m.convey) r.conveyNumber = m.convey;
+    r.publishedParcelCount = m.parcelCount;
+    if (m.instrument) r.instrument = m.instrument;
+    const prior = priorOwner(hist, m);
+    if (prior) {
+      r.seller = `${prior} (prior owner, inferred)`;
+      r.sellerInferred = true;
+      st.sellerInferred++;
+    }
+  }
+  return st;
+}

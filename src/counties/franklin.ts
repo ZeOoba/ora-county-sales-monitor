@@ -1,5 +1,7 @@
 import { arcgisQuery, num, str } from "../http.js";
 import type { ParcelSale } from "../rules.js";
+import { enrichFranklin } from "../transfer.js";
+import { loadFranklinTransfers } from "../transferFetch.js";
 import type { CountyAdapter } from "./types.js";
 
 /**
@@ -8,8 +10,9 @@ import type { CountyAdapter } from "./types.js";
  *
  * Known limits carried from the registry:
  *  - SALEDATE/SALEPRICE are the LAST sale only (G7): a parcel that sold twice in the window shows once.
- *  - Seller is not on the GIS layer. The Tax Accounting Transfer*.txt file has grantees but is a 43 MB
- *    monthly bulk drop that lags the GIS layer ~1 month; it is out of scope for this worker (v1).
+ *  - Seller is not on the GIS layer. The Tax Accounting Transfer*.txt files (monthly bulk drop, ~1 month
+ *    behind the GIS layer) have grantees only, so Seller is the INFERRED prior owner (see transfer.ts); the
+ *    same join supplies ConveyNumber, ParcelCount and InstrumentType. Failure degrades to "not published".
  *  - IsValid / VALID are NOT usable arm's-length signals (2026-09-18 correction) — not read.
  *  - Buyer = current owner of record (OWNERNME1), which equals the grantee unless the parcel re-sold.
  */
@@ -57,14 +60,34 @@ export const franklin: CountyAdapter = {
         source: "Franklin OH GIS Parcel_Features/MapServer/0 (SALEDATE/SALEPRICE; buyer = current owner of record)",
       });
     }
+    const notes: string[] = [];
+    let warn = false;
+    try {
+      const t = await loadFranklinTransfers(new Set(rows.map((r) => r.parcelId)), wait);
+      const st = enrichFranklin(rows, t.index, t.folderDate);
+      notes.push(
+        `Deed signals from the ${t.folderDate} Tax Accounting drop: ${st.matched}/${st.total} sales matched ` +
+          `(${st.unmatchedLag} dated on/after the drop, expected bulk-file lag). Seller is the INFERRED prior owner ` +
+          `on ${st.sellerInferred} rows, not a published grantor; the county publishes no grantor.`,
+      );
+      const badShare = t.rowsScanned ? t.badLines / t.rowsScanned : 0;
+      if (st.unmatchedUnexpected > Math.max(2, Math.ceil(st.total * 0.1)) || badShare > 0.005) {
+        warn = true;
+        notes.push(
+          `WARN: ${st.unmatchedUnexpected} sales dated before the drop found no transfer row; ` +
+            `${t.badLines}/${t.rowsScanned} transfer lines unparseable. Join may be degraded.`,
+        );
+      }
+    } catch (err) {
+      warn = true;
+      notes.push(
+        `WARN: Transfer-file enrichment failed (${err instanceof Error ? err.message : String(err)}); ` +
+          `sellers, deed numbers and instrument types not published this cycle.`.slice(0, 600),
+      );
+    }
     return {
       rows,
-      meta: {
-        rawCount: attrs.length,
-        maxSaleDate: maxSale,
-        notes: ["Seller not published on GIS layer (Transfer file not ingested by this worker)."],
-        warn: false,
-      },
+      meta: { rawCount: attrs.length, maxSaleDate: maxSale, notes, warn },
     };
   },
 };
