@@ -20,6 +20,7 @@ export const LATE_DAYS = 30;
 
 export type Flag =
   | "NONARMS"
+  | "RATIO-REVIEW"
   | "CONTRACT-SALE"
   | "MULTI-PARCEL"
   | "MULTI-PARCEL-INFERRED"
@@ -30,6 +31,7 @@ export type Flag =
 
 export const ALL_FLAGS: Flag[] = [
   "NONARMS",
+  "RATIO-REVIEW",
   "CONTRACT-SALE",
   "MULTI-PARCEL",
   "MULTI-PARCEL-INFERRED",
@@ -177,12 +179,15 @@ export function classify(t: Transaction): Transaction | null {
 
   const price = t.price;
   if (price === null || price < NOMINAL_PRICE) flags.add("NONARMS");
-  if (price !== null && t.assessed && t.assessed > 0) {
-    const ratio = price / t.assessed;
-    if (ratio < RATIO_LO || ratio > RATIO_HI) flags.add("NONARMS");
-  }
   if (sharesStem(t.buyer, t.seller)) flags.add("NONARMS");
   if (t.nonArmsSignal) flags.add("NONARMS");
+  // Ratio test alone is weak evidence: stale assessed values (G8) trip it on genuine high-value sales.
+  // A real-priced row whose ONLY non-arm's-length signal is the ratio band gets RATIO-REVIEW instead of
+  // NONARMS: it keeps its $/SF on the row but stays out of the median until a human validates it.
+  if (price !== null && t.assessed && t.assessed > 0) {
+    const ratio = price / t.assessed;
+    if (ratio < RATIO_LO || ratio > RATIO_HI) flags.add(flags.has("NONARMS") ? "NONARMS" : "RATIO-REVIEW");
+  }
   if (/^contract$/i.test(t.instrument.trim())) flags.add("CONTRACT-SALE");
   if (t.parcelCount > 1) flags.add(t.multiInferred ? "MULTI-PARCEL-INFERRED" : "MULTI-PARCEL");
   if (t.parcelCount > 1 && t.memberSfComplete === false) flags.add("SF-INCOMPLETE");

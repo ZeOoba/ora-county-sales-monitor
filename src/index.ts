@@ -138,6 +138,16 @@ export function median(xs: number[]): number | null {
   return Math.round((s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) * 100) / 100;
 }
 
+/**
+ * Rows that feed the coverage median / "Clean $/SF Rows". RATIO-REVIEW rows carry a $/SF on the row
+ * but stay out of the median until a human validates them; reviewN is surfaced in Coverage Notes.
+ */
+export function medianBasis(txns: Transaction[]): { clean: Transaction[]; reviewN: number } {
+  const withPsf = txns.filter((t) => t.pricePsf !== null);
+  const clean = withPsf.filter((t) => !t.flags.includes("RATIO-REVIEW"));
+  return { clean, reviewN: withPsf.length - clean.length };
+}
+
 /** Pull + process one county. Pure apart from the network; exported for the local harness. */
 export async function processCounty(
   c: CountyAdapter,
@@ -211,7 +221,10 @@ function coverageUpsert(
 ) {
   const key = `${county}|${state}|${today}`;
   const txns = stats.txns;
-  const clean = txns?.filter((t) => t.pricePsf !== null) ?? [];
+  const { clean, reviewN } = txns ? medianBasis(txns) : { clean: [], reviewN: 0 };
+  const notes = reviewN
+    ? `${stats.notes} ${reviewN} RATIO-REVIEW row(s) show $/SF but are excluded from the median.`.trim()
+    : stats.notes;
   return {
     type: "upsert" as const,
     key,
@@ -230,7 +243,7 @@ function coverageUpsert(
       "Median PSF": n(median(clean.map((t) => t.pricePsf!))),
       "Newest Sale Date": d(stats.maxSale),
       "Newest Entry Date": d(stats.maxEntry),
-      Notes: rt(stats.notes),
+      Notes: rt(notes),
     },
   };
 }

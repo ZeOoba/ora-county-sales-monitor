@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classify, nameStem, rollUp, sharesStem, transactionKey, type ParcelSale } from "../src/rules.js";
 import { parseCsv } from "../src/http.js";
-import { median } from "../src/index.js";
+import { median, medianBasis } from "../src/index.js";
 
 const row = (o: Partial<ParcelSale>): ParcelSale => ({
   parcelId: "010-000001", address: "1 MAIN ST", saleDate: "2026-06-01", price: 1_000_000, bldgSf: 10_000,
@@ -36,10 +36,26 @@ test("nominal and $0 transfers flag NONARMS and stay in the feed", () => {
   }
 });
 
-test("ratio band 0.5–4.0x", () => {
-  assert.ok(one({ price: 3_000_000, assessed: 553_600 })?.flags.includes("NONARMS")); // 5.4x
-  assert.ok(one({ price: 300_000, assessed: 800_000 })?.flags.includes("NONARMS")); // 0.375x
+test("ratio band 0.5–4.0x flags RATIO-REVIEW, not NONARMS, and keeps $/SF", () => {
+  const hi = one({ price: 3_000_000, assessed: 553_600 }); // 5.4x
+  assert.deepEqual(hi?.flags, ["RATIO-REVIEW"]);
+  assert.equal(hi?.pricePsf, 300);
+  const lo = one({ price: 300_000, assessed: 800_000 }); // 0.375x
+  assert.deepEqual(lo?.flags, ["RATIO-REVIEW"]);
+  assert.equal(lo?.pricePsf, 30);
   assert.deepEqual(one({ price: 3_000_000, assessed: 800_000 })?.flags, []); // 3.75x
+});
+
+test("ratio trip plus a hard signal stays NONARMS with no RATIO-REVIEW and no $/SF", () => {
+  const t = one({ price: 3_000_000, assessed: 553_600, nonArmsSignal: true });
+  assert.deepEqual(t?.flags, ["NONARMS"]);
+  assert.equal(t?.pricePsf, null);
+  const shared = one({ price: 3_000_000, assessed: 553_600, buyer: "SMITH HOLDINGS LLC", seller: "SMITH, JOHN" });
+  assert.deepEqual(shared?.flags, ["NONARMS"]);
+  // nominal price is never rescued into RATIO-REVIEW, even when the ratio also trips
+  const nominal = one({ price: 20_000, assessed: 100_000 });
+  assert.deepEqual(nominal?.flags, ["NONARMS"]);
+  assert.equal(nominal?.pricePsf, null);
 });
 
 test("county validity signal and contract sales", () => {
@@ -96,4 +112,17 @@ test("median", () => {
   assert.equal(median([]), null);
   assert.equal(median([3, 1, 2]), 2);
   assert.equal(median([1, 2, 3, 4]), 2.5);
+});
+
+test("median basis excludes RATIO-REVIEW rows but counts them", () => {
+  const txns = [
+    one({ price: 1_000_000, assessed: 800_000 }), // clean, $100
+    one({ price: 1_200_000, assessed: 800_000 }), // clean, $120
+    one({ price: 3_000_000, assessed: 553_600 }), // RATIO-REVIEW, $300 shown on row
+    one({ price: 0 }), // hard NONARMS, no $/SF
+  ].filter((t): t is NonNullable<typeof t> => t !== null);
+  const { clean, reviewN } = medianBasis(txns);
+  assert.equal(clean.length, 2);
+  assert.equal(reviewN, 1);
+  assert.equal(median(clean.map((t) => t.pricePsf!)), 110);
 });
