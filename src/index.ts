@@ -119,6 +119,10 @@ interface CycleState {
   date: string; // cycle run date (UTC)
   countyIdx: number;
   page: number;
+  /** Regroup carry for the county in progress: new comp key -> First Seen inherited from a retired key. */
+  carry?: Record<string, string>;
+  /** Regroup deletes waiting for the upsert of their replacement key. */
+  pending?: Record<string, string[]>;
 }
 export interface SyncState {
   v: 1;
@@ -157,28 +161,43 @@ export interface DroppedGroup {
   members: string[];
 }
 
+/** One regrouped sale: stale keys to delete, where to delete them from, and who inherits First Seen. */
+export interface RegroupPlan {
+  stale: string[];
+  /** Smallest replacement key: the delete is emitted in the same execute that upserts it. null = none (out of scope). */
+  anchor: string | null;
+  carry: string;
+  carryTo: string[];
+}
+
 /**
  * Deed numbers can prove a grouping the old buyer-name inference got wrong (singles that were one deed, a
- * group that was really two, a group that grew). The comp key encodes the grouping, so a regroup would leave
- * the old row behind next to the new ones. Per sale bucket (county + date + price): any key already in `seen`
- * that this cycle no longer emits, and whose lead parcel is a member of what it now emits (or of a group that
- * is now out of scope), is the same sale under a stale grouping. It is deleted, and EVERY new key in the bucket
- * inherits the earliest First Seen, so the regroup is never mistaken for a late-posted deed. A row that merely
- * left the feed (parcel re-sold on another date, last-sale overwrite) has no member in the bucket and is
- * history: never touched. Mutates `seen`; returns the keys to delete.
+ * group that was really two, a group that grew). The comp key encodes the grouping, so a regroup leaves the
+ * old row behind next to the new ones. Per sale bucket (county + date + price): a key already in `seen` that
+ * this cycle no longer emits, and whose lead parcel is a member of what it now emits (or of a group that is
+ * now out of scope), is the same sale under a stale grouping. A row that merely left the feed (parcel re-sold
+ * on another date, last-sale overwrite) has no member in the bucket and is history: never touched.
+ *
+ * First Seen carry: a stale SINGLE carries only to new keys sharing its parcel. A stale GROUP key's other
+ * members are unknown (legacy keys carry no membership), so it carries to every new key in the bucket.
+ *
+ * Pure: `seen` is not mutated. The caller applies a delete (and drops it from `seen`) only when it emits the
+ * anchor upsert, so a failed or shifted page can never strand a delete ahead of its replacement.
  */
-export function planRegroup(county: string, txns: Transaction[], dropped: DroppedGroup[], seen: Record<string, string>): string[] {
+export function planRegroup(county: string, txns: Transaction[], dropped: DroppedGroup[], seen: Record<string, string>): RegroupPlan[] {
   const bucket = (date: string, price: number | null) => `${date}|${price ?? "null"}`;
-  const buckets = new Map<string, { newKeys: Set<string>; members: Set<string> }>();
+  type Slot = { newKeys: Map<string, string[]>; members: Set<string> };
+  const buckets = new Map<string, Slot>();
   const slot = (b: string) => {
     let s = buckets.get(b);
-    if (!s) buckets.set(b, (s = { newKeys: new Set(), members: new Set() }));
+    if (!s) buckets.set(b, (s = { newKeys: new Map(), members: new Set() }));
     return s;
   };
   for (const t of txns) {
     const s = slot(bucket(t.saleDate, t.price));
-    s.newKeys.add(transactionKey(county, t));
-    for (const m of t.memberParcels ?? [t.parcelId]) s.members.add(m);
+    const members = t.memberParcels ?? [t.parcelId];
+    s.newKeys.set(transactionKey(county, t), members);
+    for (const m of members) s.members.add(m);
   }
   for (const d of dropped) for (const m of d.members) slot(bucket(d.saleDate, d.price)).members.add(m);
 
@@ -190,20 +209,22 @@ export function planRegroup(county: string, txns: Transaction[], dropped: Droppe
     oldByBucket.set(b, [...(oldByBucket.get(b) ?? []), k]);
   }
 
-  const deletes: string[] = [];
+  const lead = (k: string) => k.split("|")[1].split("+")[0];
+  const plans: RegroupPlan[] = [];
   for (const [b, s] of buckets) {
-    const stale = (oldByBucket.get(b) ?? []).filter(
-      (k) => !s.newKeys.has(k) && s.members.has(k.split("|")[1].split("+")[0]),
-    );
+    const stale = (oldByBucket.get(b) ?? []).filter((k) => !s.newKeys.has(k) && s.members.has(lead(k)));
     if (!stale.length) continue;
     const carry = stale.map((k) => seen[k]).sort()[0];
-    for (const nk of s.newKeys) if (!(nk in seen)) seen[nk] = carry;
-    for (const k of stale) {
-      delete seen[k];
-      deletes.push(k);
-    }
+    const staleLeads = new Set(stale.map(lead));
+    const hasGroupKey = stale.some((k) => k.split("|")[1].includes("+"));
+    const carryTo = [...s.newKeys]
+      .filter(([nk, members]) => !(nk in seen) && (hasGroupKey || members.some((m) => staleLeads.has(m))))
+      .map(([nk]) => nk)
+      .sort();
+    const anchor = [...s.newKeys.keys()].sort()[0] ?? null;
+    plans.push({ stale: stale.sort(), anchor, carry, carryTo });
   }
-  return deletes;
+  return plans;
 }
 
 // A cycle calls processCounty up to three times per county (comps pages + coverage). Executes that share a
@@ -238,9 +259,9 @@ export async function processCounty(
   return p;
 }
 
-function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string) {
+function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string, carry?: Record<string, string>) {
   const key = transactionKey(c.county, t);
-  const firstSeen = st.seen[key] ?? today;
+  const firstSeen = st.seen[key] ?? carry?.[key] ?? today;
   st.seen[key] = firstSeen;
   const postBaseline = !!st.baselineDate && firstSeen > st.baselineDate;
   const lag = postBaseline ? daysBetween(t.saleDate, firstSeen) : null;
@@ -351,16 +372,40 @@ worker.sync("countySalesSync", {
           return {
             changes,
             hasMore: true,
-            nextState: { ...st, cycle: { ...cyc, countyIdx: cyc.countyIdx + 1, page: 0 } },
+            nextState: { ...st, cycle: { date: cyc.date, countyIdx: cyc.countyIdx + 1, page: 0 } },
           };
         }
         if (cyc.page === 0 && c.deedGroups) {
-          for (const key of planRegroup(c.county, txns, dropped, st.seen)) changes.push({ type: "delete", key });
+          // Plan once per county. Stale keys stay in `seen` (they still exist in Notion) until their delete is
+          // emitted: with the replacement's upsert, or right now when there is no replacement (out of scope).
+          cyc.carry = {};
+          cyc.pending = {};
+          for (const plan of planRegroup(c.county, txns, dropped, st.seen)) {
+            for (const nk of plan.carryTo) cyc.carry[nk] = plan.carry;
+            if (plan.anchor === null) {
+              for (const key of plan.stale) {
+                changes.push({ type: "delete", key });
+                delete st.seen[key];
+              }
+            } else cyc.pending[plan.anchor] = [...(cyc.pending[plan.anchor] ?? []), ...plan.stale];
+          }
         }
         const slice = txns.slice(cyc.page * PAGE, (cyc.page + 1) * PAGE);
-        for (const t of slice) changes.push(compUpsert(c, t, st, today));
+        for (const t of slice) {
+          const key = transactionKey(c.county, t);
+          for (const stale of cyc.pending?.[key] ?? []) {
+            changes.push({ type: "delete", key: stale });
+            delete st.seen[stale];
+          }
+          if (cyc.pending) delete cyc.pending[key];
+          changes.push(compUpsert(c, t, st, today, cyc.carry));
+        }
         const done = (cyc.page + 1) * PAGE >= txns.length;
-        next = done ? { ...cyc, countyIdx: cyc.countyIdx + 1, page: 0 } : { ...cyc, page: cyc.page + 1 };
+        // Anything still pending at the end of the county (replacement never emitted) is simply replanned next
+        // cycle: its stale keys are still in `seen`.
+        next = done
+          ? { date: cyc.date, countyIdx: cyc.countyIdx + 1, page: 0 }
+          : { ...cyc, page: cyc.page + 1 };
       } catch (err) {
         // The county is skipped for this cycle; countySalesCoverageSync records the failure as ERROR.
         // Existing rows are untouched (incremental mode never deletes).

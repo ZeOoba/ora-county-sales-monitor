@@ -151,8 +151,20 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
     if (g) g.push(r);
     else groups.set(k, [r]);
   }
+  // A deed-numbered group that is missing parcels makes every other same-date, same-price row in its bucket
+  // suspect: such a row may be a deed member the transfer join could not number (ambiguous or amount
+  // mismatch). Left alone it would publish the whole deed price over one parcel's SF. Fail closed instead.
+  const shortBuckets = new Map<string, number>();
   for (const g of groups.values()) {
-    const published = g[0].conveyNumber ? g[0].publishedParcelCount ?? g.length : g.length;
+    const pub = g[0].conveyNumber ? g[0].publishedParcelCount ?? g.length : g.length;
+    if (g[0].conveyNumber && g.length < pub) {
+      const k = `${g[0].saleDate}|${g[0].price}`;
+      shortBuckets.set(k, Math.max(shortBuckets.get(k) ?? 0, pub));
+    }
+  }
+  for (const g of groups.values()) {
+    const shortPub = g[0].conveyNumber ? undefined : shortBuckets.get(`${g[0].saleDate}|${g[0].price}`);
+    const published = g[0].conveyNumber ? g[0].publishedParcelCount ?? g.length : shortPub ?? g.length;
     if (g.length === 1 && published > 1) {
       // The deed covers more parcels than this feed holds, so its price is a multi-parcel total and this
       // parcel's SF is a fraction of it. Surface that instead of publishing an overstated $/SF (G3).
@@ -177,7 +189,7 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
     const complete = g.length >= published;
     // Deed-numbered groups: the cap sees the SF we know even when the total is incomplete.
     const knownSf = g.reduce((s, x) => s + (x.bldgSf ?? 0), 0);
-    const capSf = lead.conveyNumber && g.some((x) => x.bldgSf !== null) ? knownSf : undefined;
+    const capSf = (lead.conveyNumber || shortPub !== undefined) && g.some((x) => x.bldgSf !== null) ? knownSf : undefined;
     out.push(
       base(
         {

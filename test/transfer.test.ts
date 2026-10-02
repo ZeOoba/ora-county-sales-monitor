@@ -11,7 +11,7 @@ import {
   type TransferRow,
 } from "../src/transfer.js";
 import { classify, rollUp, transactionKey, type ParcelSale } from "../src/rules.js";
-import { planRegroup } from "../src/index.js";
+import { planRegroup, type RegroupPlan } from "../src/index.js";
 
 const HDR =
   "Parcel Id\tSaleDate\tConveyNumber\tSaleAmount\tParcelCount\tOwnerName1\tOwnerName2\tTransferType\tInstrumentType\tExemptType\tSaleType\tIsValid";
@@ -187,53 +187,84 @@ test("deed covers more parcels than the feed holds: SF-INCOMPLETE, no $/SF, no r
   assert.equal(part.parcelCount, 3);
 });
 
-// ---- regroup planning (reviewer defects 1a, 3, 9b) --------------------------------------------------
+// ---- regroup planning -------------------------------------------------------------------------------
 const K = (p: string, d = "2026-06-01", price = 1_000_000) => `Franklin|${p}|${d}|${price}`;
 const grp = (rs: ParcelSale[]) => rollUp(rs).map(classify).filter((t): t is NonNullable<typeof t> => t !== null);
 const deed = (id: string, conv: string, pc: number, o: Partial<ParcelSale> = {}) =>
   row({ parcelId: id, conveyNumber: conv, publishedParcelCount: pc, ...o });
+const staleOf = (plans: RegroupPlan[]) => plans.flatMap((p) => p.stale).sort();
 
-test("regroup retires superseded SINGLE keys, carries earliest First Seen, keeps unrelated history", () => {
+test("regroup plan: stale singles retire when their replacement is written; plan never mutates seen", () => {
   const txns = grp([deed("A", "D1", 2), deed("B", "D1", 2)]);
   const seen: Record<string, string> = {
     [K("A")]: "2026-10-09",
     [K("B")]: "2026-10-02",
     [K("B", "2025-01-01")]: "2026-10-02", // same parcel, other date: history
-    [K("C")]: "2026-10-02", // different parcel, same date+price, not in any member set: history
+    [K("C")]: "2026-10-02", // different parcel, same date+price, not a member: history
   };
-  const del = planRegroup("Franklin", txns, [], seen).sort();
-  assert.deepEqual(del, [K("A"), K("B")]);
-  assert.equal(seen[K("A+1")], "2026-10-02");
-  assert.ok(K("B", "2025-01-01") in seen && K("C") in seen);
-  assert.deepEqual(planRegroup("Franklin", txns, [], seen), []); // idempotent
+  const before = JSON.stringify(seen);
+  const plans = planRegroup("Franklin", txns, [], seen);
+  assert.deepEqual(staleOf(plans), [K("A"), K("B")]);
+  assert.equal(plans[0].anchor, K("A+1")); // delete rides with the upsert of its replacement
+  assert.equal(plans[0].carry, "2026-10-02");
+  assert.deepEqual(plans[0].carryTo, [K("A+1")]);
+  assert.equal(JSON.stringify(seen), before, "planning must not touch seen: deletes are applied when emitted");
 });
 
-test("regroup retires an old GROUP key and gives EVERY new key the carried First Seen (no false LATE-POSTED)", () => {
+test("regroup plan: an old GROUP key retires; every new key that may share its parcels inherits First Seen", () => {
   // old inferred group {A,B,C}; deed data now says {A,B} is one deed and C another
   const txns = grp([deed("A", "X", 2), deed("B", "X", 2), deed("C", "Y", 1)]);
   const seen: Record<string, string> = { [K("A+2")]: "2026-10-02", [K("Z")]: "2026-10-02" };
-  const del = planRegroup("Franklin", txns, [], seen);
-  assert.deepEqual(del, [K("A+2")]);
-  assert.equal(seen[K("A+1")], "2026-10-02");
-  assert.equal(seen[K("C")], "2026-10-02");
-  assert.ok(K("Z") in seen, "a row that merely left the feed is history and must survive");
+  const plans = planRegroup("Franklin", txns, [], seen);
+  assert.deepEqual(staleOf(plans), [K("A+2")]);
+  assert.deepEqual([...plans[0].carryTo].sort(), [K("A+1"), K("C")]);
+  assert.equal(plans[0].anchor, K("A+1")); // smallest replacement key
+  assert.ok(!staleOf(plans).includes(K("Z")), "a row that merely left the feed is history");
 });
 
-test("a grown group retires its smaller predecessor", () => {
+test("regroup plan: stale SINGLES carry only to new keys that share their parcels (no false carry)", () => {
+  const txns = grp([deed("A", "D1", 2), deed("B", "D1", 2), row({ parcelId: "Q", buyer: "UNRELATED LLC" })]);
+  const seen: Record<string, string> = { [K("A")]: "2026-01-20", [K("B")]: "2026-01-20" };
+  const plans = planRegroup("Franklin", txns, [], seen);
+  assert.deepEqual(plans[0].carryTo, [K("A+1")]);
+  assert.ok(!plans.some((p) => p.carryTo.includes(K("Q"))), "an unrelated new sale in the same bucket must not inherit First Seen");
+});
+
+test("regroup plan: a grown group retires its smaller predecessor", () => {
   const txns = grp([deed("A", "X", 3), deed("B", "X", 3), deed("C", "X", 3)]);
-  const seen: Record<string, string> = { [K("A+1")]: "2026-10-02" };
-  assert.deepEqual(planRegroup("Franklin", txns, [], seen), [K("A+1")]);
-  assert.equal(seen[K("A+2")], "2026-10-02");
+  const plans = planRegroup("Franklin", txns, [], { [K("A+1")]: "2026-10-02" });
+  assert.deepEqual(staleOf(plans), [K("A+1")]);
+  assert.equal(plans[0].anchor, K("A+2"));
 });
 
-test("a group that classify drops as over-cap still retires the stale single priced on part of the deed", () => {
+test("regroup plan: an over-cap group still retires the stale single; no replacement means no anchor", () => {
   const rs = [deed("A", "X", 2, { bldgSf: 100_000 }), deed("B", "X", 2, { bldgSf: 60_000 })];
-  const rolled = rollUp(rs);
-  assert.equal(classify(rolled[0]), null); // 160K total: out of scope
-  const seen: Record<string, string> = { [K("A")]: "2026-10-02" };
+  assert.equal(classify(rollUp(rs)[0]), null); // 160K total: out of scope
   const dropped = [{ saleDate: "2026-06-01", price: 1_000_000, members: ["A", "B"] }];
-  assert.deepEqual(planRegroup("Franklin", [], dropped, seen), [K("A")]);
-  assert.equal(K("A") in seen, false);
+  const plans = planRegroup("Franklin", [], dropped, { [K("A")]: "2026-10-02" });
+  assert.deepEqual(staleOf(plans), [K("A")]);
+  assert.equal(plans[0].anchor, null);
+});
+
+test("regroup plan is idempotent once the stale keys are gone", () => {
+  const txns = grp([deed("A", "D1", 2), deed("B", "D1", 2)]);
+  assert.deepEqual(planRegroup("Franklin", txns, [], { [K("A+1")]: "2026-10-02" }), []);
+});
+
+// ---- a member left without a deed number must not show an overstated $/SF (reviewer, round 2) ---------
+test("deed member without a deed number never gets a clean $/SF from the full deed price", () => {
+  // deed X covers A and B; A also has an ambiguous same-day record so it carries no deed number
+  const a = row({ parcelId: "A", price: 1_000_000, bldgSf: 10_000 });
+  const b = deed("B", "X", 2, { price: 1_000_000, bldgSf: 10_000 });
+  const out = rollUp([a, b]).map(classify);
+  assert.equal(out.length, 2);
+  for (const t of out) {
+    assert.ok(t!.flags.includes("SF-INCOMPLETE"), t!.parcelId);
+    assert.equal(t!.pricePsf, null, t!.parcelId);
+    assert.equal(t!.parcelCount, 2);
+  }
+  // an unrelated sale on another date or price is untouched
+  assert.equal(classify(rollUp([row({ parcelId: "A" }), deed("B", "X", 2, { saleDate: "2026-07-01" })])[0])!.pricePsf, 100);
 });
 
 // ---- SF cap must see through the multi-parcel guard (reviewer defect 9a) ----------------------------

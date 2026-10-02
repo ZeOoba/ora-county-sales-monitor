@@ -69,9 +69,20 @@ for (const r of rollUp(rows)) {
   if (!classify(r) && r.parcelCount > 1) dropped.push({ saleDate: r.saleDate, price: r.price, members: r.memberParcels ?? [r.parcelId] });
 }
 const seen: Record<string, string> = Object.fromEntries([...sk].map((k) => [k, "2026-10-02"]));
-const deletes = planRegroup("Franklin", enriched, dropped, seen);
-console.log(`migration: previously deployed keys ${sk.size} -> deletes ${JSON.stringify(deletes)}`);
+const plans = planRegroup("Franklin", enriched, dropped, seen);
+const deletes = plans.flatMap((p) => p.stale);
+console.log(`migration: previously deployed keys ${sk.size} -> deletes ${JSON.stringify(deletes.sort())}`);
 assert.deepEqual([...deletes].sort(), [...removed].sort(), "deletes must be exactly the superseded keys");
-assert.ok([...ek].every((k) => k in seen), "every emitted key must be tracked after planning");
-assert.ok([...ek].every((k) => seen[k] === "2026-10-02"), "carried First Seen must not become today");
+assert.ok(plans.every((p) => p.carry === "2026-10-02"));
+const carried = new Set(plans.flatMap((p) => p.carryTo));
+assert.ok([...ek].every((k) => k in seen || carried.has(k) || !added.includes(k)), "new regrouped keys must inherit First Seen");
+for (const p of plans) console.log("  plan:", JSON.stringify({ stale: p.stale, anchor: p.anchor, carryTo: p.carryTo }));
 console.log("MIGRATION ASSERTIONS PASSED");
+
+// Spot check for the out-of-scope groups: member SF as published by the county (double-count guard).
+const bySale = new Map<string, ParcelSale[]>();
+for (const r of rows) bySale.set(`${r.saleDate}|${r.price}`, [...(bySale.get(`${r.saleDate}|${r.price}`) ?? []), r]);
+for (const d of dropped) {
+  const ms = (bySale.get(`${d.saleDate}|${d.price}`) ?? []).filter((r) => d.members.includes(r.parcelId));
+  console.log(`OVER-CAP ${d.saleDate} $${d.price}:`, ms.map((m) => `${m.parcelId} ${m.address} SF=${m.bldgSf}`).join(" | "));
+}
