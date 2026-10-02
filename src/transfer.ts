@@ -143,13 +143,19 @@ export class TransferScanner {
       if (missing.length) throw new Error(`Transfer header missing columns: ${missing.join(", ")}`);
       this.cols = cols;
       this.width = f.length;
+      this.pidCol = cols["Parcel Id"];
       return;
     }
     this.rows++;
-    // Fast path: ~99% of the 194 MB belongs to other parcels. The parcel id is the first field, so test it
-    // before paying for a split. Malformed-line accounting therefore covers lines for wanted parcels only
-    // (the only ones that can affect output).
-    const pid = line.charCodeAt(0) === 34 ? line.slice(1, 11) : line.slice(0, 10);
+    // Fast path: ~99% of the 194 MB belongs to other parcels, so test the parcel id before paying for a
+    // split. It is only valid while Parcel Id is column 0; any other layout takes the slow path. Malformed-
+    // line accounting therefore covers lines for wanted parcels only (the only ones that can affect output).
+    const pid =
+      this.pidCol === 0
+        ? line.charCodeAt(0) === 34
+          ? line.slice(1, 11)
+          : line.slice(0, 10)
+        : parcel10(line.split("\t")[this.pidCol] ?? "");
     if (!this.wanted.has(pid)) return;
     const f = line.split("\t");
     if (f.length !== this.width) {
@@ -182,17 +188,32 @@ export class TransferScanner {
   }
 
   private width = 0;
+  private pidCol = 0;
 }
 
 export interface EnrichStats {
   matched: number;
   unmatchedLag: number; // sale dated on/after the folder date: expected (bulk drop lags the GIS layer)
   unmatchedUnexpected: number; // dated before the folder date yet absent: a real join problem
+  ambiguous: number; // several deeds fit and the buyer does not pick one: nothing is published for the row
   sellerInferred: number;
   total: number;
 }
 
+const normName = (s: string) =>
+  s
+    .toUpperCase()
+    .replace(/[^A-Z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+/**
+ * Previous owner of the parcel before `match`: the latest strictly-earlier grantee with a name.
+ * Returns null when another deed with a different grantee is recorded the same day (a same-day chain),
+ * because the true seller is then unknowable from this file.
+ */
 export function priorOwner(hist: TransferRow[], match: TransferRow): string | null {
+  if (hist.some((h) => h !== match && h.iso === match.iso && h.owner1 && h.owner1 !== match.owner1)) return null;
   const before = hist
     .filter((h) => h.iso < match.iso && h.owner1)
     .sort((a, b) => a.iso.localeCompare(b.iso));
@@ -202,15 +223,40 @@ export function priorOwner(hist: TransferRow[], match: TransferRow): string | nu
 }
 
 /**
+ * Pick the transfer row for one GIS sale. Several rows can share parcel + date + price (chain or corrective
+ * deeds): then the GIS buyer must single one out, otherwise nothing is published. With no GIS price only a
+ * lone deed on that date qualifies.
+ */
+export function pickDeed(r: ParcelSale, hist: TransferRow[]): { row?: TransferRow; ambiguous: boolean } {
+  const same = hist.filter((h) => h.iso === r.saleDate && (r.price === null || Math.abs(h.amount - r.price) < 1));
+  if (!same.length) return { ambiguous: false };
+  if (r.price === null) return same.length === 1 ? { row: same[0], ambiguous: false } : { ambiguous: true };
+  if (new Set(same.map((h) => h.convey || `#${h.owner1}`)).size === 1) return { row: same[0], ambiguous: false };
+  const bn = normName(r.buyer);
+  const byBuyer = same.filter((h) => normName(h.owner1) === bn || normName(`${h.owner1} ${h.owner2}`) === bn);
+  return byBuyer.length === 1 ? { row: byBuyer[0], ambiguous: false } : { ambiguous: true };
+}
+
+/**
  * Attach deed signals to GIS sale rows (mutates). Match key = parcel + sale date + price (the GIS layer
  * carries only the last sale, so date alone could hit a different deed on the same day).
  */
 export function enrichFranklin(rows: ParcelSale[], idx: TransferIndex, folderDate: string): EnrichStats {
-  const st: EnrichStats = { matched: 0, unmatchedLag: 0, unmatchedUnexpected: 0, sellerInferred: 0, total: rows.length };
+  const st: EnrichStats = {
+    matched: 0,
+    unmatchedLag: 0,
+    unmatchedUnexpected: 0,
+    ambiguous: 0,
+    sellerInferred: 0,
+    total: rows.length,
+  };
   for (const r of rows) {
     const hist = idx.get(r.parcelId) ?? [];
-    const same = hist.filter((h) => h.iso === r.saleDate && (r.price === null || Math.abs(h.amount - r.price) < 1));
-    const m = same[0];
+    const { row: m, ambiguous } = pickDeed(r, hist);
+    if (ambiguous) {
+      st.ambiguous++;
+      continue;
+    }
     if (!m) {
       if (r.saleDate >= folderDate) st.unmatchedLag++;
       else st.unmatchedUnexpected++;

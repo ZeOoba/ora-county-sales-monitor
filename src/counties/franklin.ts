@@ -23,6 +23,7 @@ export const franklin: CountyAdapter = {
   county: "Franklin",
   state: "OH",
   market: "Columbus OH",
+  deedGroups: true,
   async pull(windowStart, wait) {
     const attrs = await arcgisQuery(
       LAYER,
@@ -62,6 +63,7 @@ export const franklin: CountyAdapter = {
     }
     const notes: string[] = [];
     let warn = false;
+    let skipComps = false;
     try {
       const t = await loadFranklinTransfers(new Set(rows.map((r) => r.parcelId)), wait);
       const st = enrichFranklin(rows, t.index, t.folderDate);
@@ -71,23 +73,28 @@ export const franklin: CountyAdapter = {
           `on ${st.sellerInferred} rows, not a published grantor; the county publishes no grantor.`,
       );
       const badShare = t.rowsScanned ? t.badLines / t.rowsScanned : 0;
+      if (st.ambiguous) notes.push(`${st.ambiguous} sale(s) fit several same-day deeds; no deed data published for them.`);
       if (st.unmatchedUnexpected > Math.max(2, Math.ceil(st.total * 0.1)) || badShare > 0.005) {
         warn = true;
+        skipComps = true;
         notes.push(
           `WARN: ${st.unmatchedUnexpected} sales dated before the drop found no transfer row; ` +
-            `${t.badLines}/${t.rowsScanned} transfer lines unparseable. Join may be degraded.`,
+            `${t.badLines}/${t.rowsScanned} transfer lines unparseable. Join degraded: Franklin comps not emitted this cycle.`,
         );
       }
     } catch (err) {
       warn = true;
+      skipComps = true;
       notes.push(
-        `WARN: Transfer-file enrichment failed (${err instanceof Error ? err.message : String(err)}); ` +
-          `sellers, deed numbers and instrument types not published this cycle.`.slice(0, 600),
+        (
+          `WARN: Transfer-file enrichment failed (${err instanceof Error ? err.message : String(err)}); ` +
+          `Franklin comps not emitted this cycle (grouping would revert to inference).`
+        ).slice(0, 600),
       );
     }
     return {
       rows,
-      meta: { rawCount: attrs.length, maxSaleDate: maxSale, notes, warn },
+      meta: { rawCount: attrs.length, maxSaleDate: maxSale, notes, warn, skipComps },
     };
   },
 };

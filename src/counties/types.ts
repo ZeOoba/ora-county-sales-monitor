@@ -7,6 +7,8 @@ export interface PullMeta {
   maxEntryDate?: string | null;
   notes: string[];
   warn: boolean;
+  /** Pull succeeded but is degraded in a way that would corrupt grouping: emit no comps this cycle. */
+  skipComps?: boolean;
 }
 
 export interface CountyAdapter {
@@ -14,5 +16,7 @@ export interface CountyAdapter {
   county: string;
   state: string;
   market: string;
+  /** Adapter publishes deed numbers, so a regroup can retire stale rows (planRegroup). */
+  deedGroups?: boolean;
   pull(windowStart: string, wait: Waiter): Promise<{ rows: ParcelSale[]; meta: PullMeta }>;
 }

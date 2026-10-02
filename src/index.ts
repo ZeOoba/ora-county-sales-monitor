@@ -150,46 +150,88 @@ export function medianBasis(txns: Transaction[]): { clean: Transaction[]; review
   return { clean, reviewN: withPsf.length - clean.length };
 }
 
+/** A multi-parcel sale that classify() put out of scope: its members still retire stale rows (see planRegroup). */
+export interface DroppedGroup {
+  saleDate: string;
+  price: number | null;
+  members: string[];
+}
+
 /**
- * A deed group can replace rows the worker emitted earlier as singles (the old buyer-name inference
- * missed a grouping the deed number later proved). Same parcel + date + price, now inside a group, is the
- * same sale: delete the stale single and carry its earliest First Seen to the group key so the regroup is
- * not mistaken for a late-posted deed. Only keys already in `seen` (written by this worker) are touched;
- * a parcel that merely re-sold on another date is history and is never deleted.
+ * Deed numbers can prove a grouping the old buyer-name inference got wrong (singles that were one deed, a
+ * group that was really two, a group that grew). The comp key encodes the grouping, so a regroup would leave
+ * the old row behind next to the new ones. Per sale bucket (county + date + price): any key already in `seen`
+ * that this cycle no longer emits, and whose lead parcel is a member of what it now emits (or of a group that
+ * is now out of scope), is the same sale under a stale grouping. It is deleted, and EVERY new key in the bucket
+ * inherits the earliest First Seen, so the regroup is never mistaken for a late-posted deed. A row that merely
+ * left the feed (parcel re-sold on another date, last-sale overwrite) has no member in the bucket and is
+ * history: never touched. Mutates `seen`; returns the keys to delete.
  */
-export function adoptSuperseded(county: string, t: Transaction, seen: Record<string, string>): string[] {
-  if (!t.memberParcels || t.memberParcels.length < 2) return [];
-  const groupKey = transactionKey(county, t);
-  const stale = t.memberParcels
-    .map((p) => `${county}|${p}|${t.saleDate}|${t.price ?? "null"}`)
-    .filter((k) => k !== groupKey && k in seen);
-  if (!stale.length) return [];
-  if (!(groupKey in seen)) seen[groupKey] = stale.map((k) => seen[k]).sort()[0];
-  for (const k of stale) delete seen[k];
-  return stale;
+export function planRegroup(county: string, txns: Transaction[], dropped: DroppedGroup[], seen: Record<string, string>): string[] {
+  const bucket = (date: string, price: number | null) => `${date}|${price ?? "null"}`;
+  const buckets = new Map<string, { newKeys: Set<string>; members: Set<string> }>();
+  const slot = (b: string) => {
+    let s = buckets.get(b);
+    if (!s) buckets.set(b, (s = { newKeys: new Set(), members: new Set() }));
+    return s;
+  };
+  for (const t of txns) {
+    const s = slot(bucket(t.saleDate, t.price));
+    s.newKeys.add(transactionKey(county, t));
+    for (const m of t.memberParcels ?? [t.parcelId]) s.members.add(m);
+  }
+  for (const d of dropped) for (const m of d.members) slot(bucket(d.saleDate, d.price)).members.add(m);
+
+  const oldByBucket = new Map<string, string[]>();
+  for (const k of Object.keys(seen)) {
+    const p = k.split("|");
+    if (p.length !== 4 || p[0] !== county) continue;
+    const b = `${p[2]}|${p[3]}`;
+    oldByBucket.set(b, [...(oldByBucket.get(b) ?? []), k]);
+  }
+
+  const deletes: string[] = [];
+  for (const [b, s] of buckets) {
+    const stale = (oldByBucket.get(b) ?? []).filter(
+      (k) => !s.newKeys.has(k) && s.members.has(k.split("|")[1].split("+")[0]),
+    );
+    if (!stale.length) continue;
+    const carry = stale.map((k) => seen[k]).sort()[0];
+    for (const nk of s.newKeys) if (!(nk in seen)) seen[nk] = carry;
+    for (const k of stale) {
+      delete seen[k];
+      deletes.push(k);
+    }
+  }
+  return deletes;
 }
 
 // A cycle calls processCounty up to three times per county (comps pages + coverage). Executes that share a
 // process reuse one pull; a fresh process simply pulls again. Keyed by window start, so it never crosses days.
 const PULL_TTL_MS = 15 * 60_000;
-const pullMemo = new Map<string, { at: number; p: Promise<{ txns: Transaction[]; meta: PullMeta }> }>();
+type CountyPull = { txns: Transaction[]; meta: PullMeta; dropped: DroppedGroup[] };
+const pullMemo = new Map<string, { at: number; p: Promise<CountyPull> }>();
 
 /** Pull + process one county. Pure apart from the network; exported for the local harness. */
 export async function processCounty(
   c: CountyAdapter,
   windowStart: string,
   waiter: () => Promise<void>,
-): Promise<{ txns: Transaction[]; meta: PullMeta }> {
+): Promise<CountyPull> {
   const memoKey = `${c.county}|${windowStart}`;
   const hit = pullMemo.get(memoKey);
   if (hit && Date.now() - hit.at < PULL_TTL_MS) return hit.p;
   const p = (async () => {
     const { rows, meta } = await c.pull(windowStart, waiter);
-    const txns = rollUp(rows)
-      .map(classify)
-      .filter((t): t is Transaction => t !== null)
-      .sort((a, b) => transactionKey(c.county, a).localeCompare(transactionKey(c.county, b)));
-    return { txns, meta };
+    const txns: Transaction[] = [];
+    const dropped: DroppedGroup[] = [];
+    for (const r of rollUp(rows)) {
+      const t = classify(r);
+      if (t) txns.push(t);
+      else if (r.parcelCount > 1) dropped.push({ saleDate: r.saleDate, price: r.price, members: r.memberParcels ?? [r.parcelId] });
+    }
+    txns.sort((a, b) => transactionKey(c.county, a).localeCompare(transactionKey(c.county, b)));
+    return { txns, meta, dropped };
   })();
   pullMemo.set(memoKey, { at: Date.now(), p });
   p.catch(() => pullMemo.delete(memoKey)); // never cache a failure
@@ -301,12 +343,22 @@ worker.sync("countySalesSync", {
       const c = COUNTIES[cyc.countyIdx];
       let next: CycleState;
       try {
-        const { txns } = await processCounty(c, windowStart, wait);
-        const slice = txns.slice(cyc.page * PAGE, (cyc.page + 1) * PAGE);
-        for (const t of slice) {
-          for (const key of adoptSuperseded(c.county, t, st.seen)) changes.push({ type: "delete", key });
-          changes.push(compUpsert(c, t, st, today));
+        const { txns, meta, dropped } = await processCounty(c, windowStart, wait);
+        if (meta.skipComps) {
+          // Degraded pull (e.g. deed data unavailable): grouping would silently revert to the inference and
+          // re-create rows the deed numbers already retired. Emit nothing for this county; coverage shows WARN.
+          console.error(`[${c.county}] degraded pull - comps not emitted this cycle`);
+          return {
+            changes,
+            hasMore: true,
+            nextState: { ...st, cycle: { ...cyc, countyIdx: cyc.countyIdx + 1, page: 0 } },
+          };
         }
+        if (cyc.page === 0 && c.deedGroups) {
+          for (const key of planRegroup(c.county, txns, dropped, st.seen)) changes.push({ type: "delete", key });
+        }
+        const slice = txns.slice(cyc.page * PAGE, (cyc.page + 1) * PAGE);
+        for (const t of slice) changes.push(compUpsert(c, t, st, today));
         const done = (cyc.page + 1) * PAGE >= txns.length;
         next = done ? { ...cyc, countyIdx: cyc.countyIdx + 1, page: 0 } : { ...cyc, page: cyc.page + 1 };
       } catch (err) {

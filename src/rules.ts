@@ -72,6 +72,11 @@ export interface ParcelSale {
   publishedParcelCount?: number;
   /** seller is the previous owner on the parcel, inferred from transfer history; not a published grantor. */
   sellerInferred?: boolean;
+  /**
+   * Known building SF for the SF-cap test when bldgSf was nulled because the deed covers parcels this feed
+   * does not hold. Without it, nulling SF would let an over-cap building slip past the cap.
+   */
+  capSf?: number | null;
 }
 
 export interface Transaction extends ParcelSale {
@@ -152,7 +157,13 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
       // The deed covers more parcels than this feed holds, so its price is a multi-parcel total and this
       // parcel's SF is a fraction of it. Surface that instead of publishing an overstated $/SF (G3).
       // Assessed value is this parcel's only, so the price/assessed ratio test would be meaningless too.
-      out.push(base({ ...g[0], bldgSf: null, assessed: null, memberSfComplete: false, sfSource: "none" }, published, false));
+      out.push(
+        base(
+          { ...g[0], capSf: g[0].bldgSf, bldgSf: null, assessed: null, memberSfComplete: false, sfSource: "none" },
+          published,
+          false,
+        ),
+      );
       continue;
     }
     if (g.length === 1) {
@@ -164,6 +175,9 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
     const sf = sfKnown ? g.reduce((s, x) => s + (x.bldgSf ?? 0), 0) : null;
     const lead = g[0];
     const complete = g.length >= published;
+    // Deed-numbered groups: the cap sees the SF we know even when the total is incomplete.
+    const knownSf = g.reduce((s, x) => s + (x.bldgSf ?? 0), 0);
+    const capSf = lead.conveyNumber && g.some((x) => x.bldgSf !== null) ? knownSf : undefined;
     out.push(
       base(
         {
@@ -173,6 +187,7 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
           memberParcels: g.map((x) => x.parcelId),
           memberSfComplete: sfKnown,
           sfSource: sfKnown ? lead.sfSource : "none",
+          capSf,
         },
         Math.max(g.length, published),
         !lead.conveyNumber,
@@ -192,7 +207,8 @@ function base(r: ParcelSale, parcelCount: number, multiInferred: boolean): Trans
  * since its signal is county-specific.
  */
 export function classify(t: Transaction): Transaction | null {
-  if (t.bldgSf !== null && t.bldgSf >= SF_CAP) return null;
+  const capSf = t.capSf ?? t.bldgSf;
+  if (capSf !== null && capSf >= SF_CAP) return null;
   const flags = new Set<Flag>();
 
   const price = t.price;
@@ -211,7 +227,8 @@ export function classify(t: Transaction): Transaction | null {
   if (t.parcelCount > 1) flags.add(t.multiInferred ? "MULTI-PARCEL-INFERRED" : "MULTI-PARCEL");
   if (t.parcelCount > 1 && t.memberSfComplete === false) flags.add("SF-INCOMPLETE");
   if (t.bldgSf === null && !flags.has("SF-INCOMPLETE")) flags.add("SF-UNPUBLISHED");
-  if (isOraAffiliated(t.buyer, t.seller)) flags.add("ORA-AFFILIATED");
+  // An inferred prior owner is a guess; it must not stamp a counterparty as ORA-affiliated.
+  if (isOraAffiliated(t.buyer, t.sellerInferred ? "" : t.seller)) flags.add("ORA-AFFILIATED");
 
   // $/SF: only where price and SF are both real, transaction is clean. Blank, never zero, never imputed.
   let psf: number | null = null;

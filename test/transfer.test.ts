@@ -11,7 +11,7 @@ import {
   type TransferRow,
 } from "../src/transfer.js";
 import { classify, rollUp, transactionKey, type ParcelSale } from "../src/rules.js";
-import { adoptSuperseded } from "../src/index.js";
+import { planRegroup } from "../src/index.js";
 
 const HDR =
   "Parcel Id\tSaleDate\tConveyNumber\tSaleAmount\tParcelCount\tOwnerName1\tOwnerName2\tTransferType\tInstrumentType\tExemptType\tSaleType\tIsValid";
@@ -187,24 +187,113 @@ test("deed covers more parcels than the feed holds: SF-INCOMPLETE, no $/SF, no r
   assert.equal(part.parcelCount, 3);
 });
 
-test("deed group supersedes only the worker's own stale single rows and keeps the earliest First Seen", () => {
-  const a = row({ parcelId: "A", conveyNumber: "D1", publishedParcelCount: 2, buyer: "X LLC" });
-  const b = row({ parcelId: "B", conveyNumber: "D1", publishedParcelCount: 2, buyer: "Y LLC" });
-  const g = classify(rollUp([a, b])[0])!;
+// ---- regroup planning (reviewer defects 1a, 3, 9b) --------------------------------------------------
+const K = (p: string, d = "2026-06-01", price = 1_000_000) => `Franklin|${p}|${d}|${price}`;
+const grp = (rs: ParcelSale[]) => rollUp(rs).map(classify).filter((t): t is NonNullable<typeof t> => t !== null);
+const deed = (id: string, conv: string, pc: number, o: Partial<ParcelSale> = {}) =>
+  row({ parcelId: id, conveyNumber: conv, publishedParcelCount: pc, ...o });
+
+test("regroup retires superseded SINGLE keys, carries earliest First Seen, keeps unrelated history", () => {
+  const txns = grp([deed("A", "D1", 2), deed("B", "D1", 2)]);
   const seen: Record<string, string> = {
-    "Franklin|A|2026-06-01|1000000": "2026-10-09",
-    "Franklin|B|2026-06-01|1000000": "2026-10-02",
-    "Franklin|B|2025-01-01|1000000": "2026-10-02", // same parcel, different date: history, must survive
-    "Franklin|C|2026-06-01|1000000": "2026-10-02", // different parcel: must survive
+    [K("A")]: "2026-10-09",
+    [K("B")]: "2026-10-02",
+    [K("B", "2025-01-01")]: "2026-10-02", // same parcel, other date: history
+    [K("C")]: "2026-10-02", // different parcel, same date+price, not in any member set: history
   };
-  const dropped = adoptSuperseded("Franklin", g, seen).sort();
-  assert.deepEqual(dropped, ["Franklin|A|2026-06-01|1000000", "Franklin|B|2026-06-01|1000000"]);
-  assert.equal(seen[transactionKey("Franklin", g)], "2026-10-02"); // earliest of the two, not today
-  assert.ok("Franklin|B|2025-01-01|1000000" in seen && "Franklin|C|2026-06-01|1000000" in seen);
-  // idempotent: a second cycle finds nothing left to supersede
-  assert.deepEqual(adoptSuperseded("Franklin", g, seen), []);
-  // singles and unseen groups are untouched
-  assert.deepEqual(adoptSuperseded("Franklin", classify(rollUp([row({})])[0])!, seen), []);
+  const del = planRegroup("Franklin", txns, [], seen).sort();
+  assert.deepEqual(del, [K("A"), K("B")]);
+  assert.equal(seen[K("A+1")], "2026-10-02");
+  assert.ok(K("B", "2025-01-01") in seen && K("C") in seen);
+  assert.deepEqual(planRegroup("Franklin", txns, [], seen), []); // idempotent
+});
+
+test("regroup retires an old GROUP key and gives EVERY new key the carried First Seen (no false LATE-POSTED)", () => {
+  // old inferred group {A,B,C}; deed data now says {A,B} is one deed and C another
+  const txns = grp([deed("A", "X", 2), deed("B", "X", 2), deed("C", "Y", 1)]);
+  const seen: Record<string, string> = { [K("A+2")]: "2026-10-02", [K("Z")]: "2026-10-02" };
+  const del = planRegroup("Franklin", txns, [], seen);
+  assert.deepEqual(del, [K("A+2")]);
+  assert.equal(seen[K("A+1")], "2026-10-02");
+  assert.equal(seen[K("C")], "2026-10-02");
+  assert.ok(K("Z") in seen, "a row that merely left the feed is history and must survive");
+});
+
+test("a grown group retires its smaller predecessor", () => {
+  const txns = grp([deed("A", "X", 3), deed("B", "X", 3), deed("C", "X", 3)]);
+  const seen: Record<string, string> = { [K("A+1")]: "2026-10-02" };
+  assert.deepEqual(planRegroup("Franklin", txns, [], seen), [K("A+1")]);
+  assert.equal(seen[K("A+2")], "2026-10-02");
+});
+
+test("a group that classify drops as over-cap still retires the stale single priced on part of the deed", () => {
+  const rs = [deed("A", "X", 2, { bldgSf: 100_000 }), deed("B", "X", 2, { bldgSf: 60_000 })];
+  const rolled = rollUp(rs);
+  assert.equal(classify(rolled[0]), null); // 160K total: out of scope
+  const seen: Record<string, string> = { [K("A")]: "2026-10-02" };
+  const dropped = [{ saleDate: "2026-06-01", price: 1_000_000, members: ["A", "B"] }];
+  assert.deepEqual(planRegroup("Franklin", [], dropped, seen), [K("A")]);
+  assert.equal(K("A") in seen, false);
+});
+
+// ---- SF cap must see through the multi-parcel guard (reviewer defect 9a) ----------------------------
+test("over-cap parcel of a larger deed stays out of scope; known partial SF >= cap also drops", () => {
+  assert.equal(classify(rollUp([deed("A", "X", 2, { bldgSf: 200_000 })])[0]), null);
+  const part = rollUp([deed("A", "X", 3, { bldgSf: 100_000 }), deed("B", "X", 3, { bldgSf: 60_000 })])[0];
+  assert.equal(classify(part), null);
+  const under = classify(rollUp([deed("A", "X", 2, { bldgSf: 20_000 })])[0]);
+  assert.ok(under && under.flags.includes("SF-INCOMPLETE") && under.pricePsf === null);
+});
+
+// ---- deed matching ambiguity (reviewer defect 6) ----------------------------------------------------
+test("two deeds, same parcel/date/price: pick the buyer's deed; no seller when same-day owners differ", () => {
+  const idx = new Map([
+    ["010-000001", [
+      tr({ iso: "2010-01-01", owner1: "OLD OWNER", convey: "1" }),
+      tr({ iso: "2026-01-15", amount: 900_000, convey: "2", owner1: "MIDDLE LLC" }),
+      tr({ iso: "2026-01-15", amount: 900_000, convey: "3", owner1: "ACME LLC" }),
+    ]],
+  ]);
+  const r = row({ saleDate: "2026-01-15", price: 900_000, buyer: "ACME LLC" });
+  const st = enrichFranklin([r], idx, "2026-09-15");
+  assert.equal(r.conveyNumber, "3");
+  assert.equal(r.sellerInferred, undefined);
+  assert.equal(r.seller, "not published");
+  assert.equal(st.matched, 1);
+});
+
+test("ambiguous match with no buyer agreement publishes nothing from the transfer file", () => {
+  const idx = new Map([
+    ["010-000001", [
+      tr({ iso: "2026-01-15", amount: 900_000, convey: "2", owner1: "ONE LLC" }),
+      tr({ iso: "2026-01-15", amount: 900_000, convey: "3", owner1: "TWO LLC" }),
+    ]],
+  ]);
+  const r = row({ saleDate: "2026-01-15", price: 900_000, buyer: "SOMEBODY ELSE" });
+  const st = enrichFranklin([r], idx, "2026-09-15");
+  assert.equal(r.conveyNumber, undefined);
+  assert.equal(r.instrument, "");
+  assert.equal(st.ambiguous, 1);
+  assert.equal(st.matched, 0);
+});
+
+test("null GIS price matches only when exactly one deed is on that date", () => {
+  const one = new Map([["010-000001", [tr({ iso: "2026-01-15", convey: "2" })]]]);
+  const r1 = row({ saleDate: "2026-01-15", price: null });
+  enrichFranklin([r1], one, "2026-09-15");
+  assert.equal(r1.conveyNumber, "2");
+  const two = new Map([["010-000001", [tr({ iso: "2026-01-15", convey: "2" }), tr({ iso: "2026-01-15", convey: "3", owner1: "X" })]]]);
+  const r2 = row({ saleDate: "2026-01-15", price: null });
+  enrichFranklin([r2], two, "2026-09-15");
+  assert.equal(r2.conveyNumber, undefined);
+});
+
+// ---- inferred seller must not set ORA-AFFILIATED (reviewer defect 7) --------------------------------
+test("inferred seller never sets ORA-AFFILIATED; a published one still does", () => {
+  const inferred = classify(rollUp([row({ seller: "OXFORD WIDGETS INC (prior owner, inferred)", sellerInferred: true })])[0]);
+  assert.ok(!inferred?.flags.includes("ORA-AFFILIATED"));
+  const published = classify(rollUp([row({ seller: "OXFORD WIDGETS INC" })])[0]);
+  assert.ok(published?.flags.includes("ORA-AFFILIATED"));
 });
 
 test("zero-price deed rows stay individual rows (re-titlings), deed number or not", () => {

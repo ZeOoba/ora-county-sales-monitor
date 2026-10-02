@@ -61,3 +61,17 @@ const { clean } = medianBasis(enriched);
 const { clean: cleanOld } = medianBasis(stripped);
 console.log(`clean $/SF rows: ${clean.length} (inferred grouping ${cleanOld.length})`);
 assert.equal(new Set([...ek]).size, enriched.length, "duplicate keys");
+
+// ---- migration: what would the first enriched cycle delete, given the previously deployed keys? --------------
+import { planRegroup, type DroppedGroup } from "../src/index.js";
+const dropped: DroppedGroup[] = [];
+for (const r of rollUp(rows)) {
+  if (!classify(r) && r.parcelCount > 1) dropped.push({ saleDate: r.saleDate, price: r.price, members: r.memberParcels ?? [r.parcelId] });
+}
+const seen: Record<string, string> = Object.fromEntries([...sk].map((k) => [k, "2026-10-02"]));
+const deletes = planRegroup("Franklin", enriched, dropped, seen);
+console.log(`migration: previously deployed keys ${sk.size} -> deletes ${JSON.stringify(deletes)}`);
+assert.deepEqual([...deletes].sort(), [...removed].sort(), "deletes must be exactly the superseded keys");
+assert.ok([...ek].every((k) => k in seen), "every emitted key must be tracked after planning");
+assert.ok([...ek].every((k) => seen[k] === "2026-10-02"), "carried First Seen must not become today");
+console.log("MIGRATION ASSERTIONS PASSED");

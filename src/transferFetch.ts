@@ -37,7 +37,10 @@ async function range(url: string, spec: string, wait: Waiter): Promise<Response>
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   // 206 = ranged. A plain 200 would stream the whole 121 MB zip, which we never want.
-  if (res.status !== 206) throw new Error(`Range request not honoured (HTTP ${res.status}) — ${url.slice(0, 160)}`);
+  if (res.status !== 206) {
+    await res.body?.cancel().catch(() => undefined); // never leave a 121 MB body streaming
+    throw new Error(`Range request not honoured (HTTP ${res.status}) — ${url.slice(0, 160)}`);
+  }
   return res;
 }
 
