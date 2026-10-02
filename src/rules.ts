@@ -173,7 +173,7 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
         base(
           { ...g[0], capSf: g[0].bldgSf, bldgSf: null, assessed: null, memberSfComplete: false, sfSource: "none" },
           published,
-          false,
+          shortPub !== undefined, // placed by the short-bucket rule, not confirmed by a deed number
         ),
       );
       continue;

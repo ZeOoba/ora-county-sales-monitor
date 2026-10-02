@@ -66,3 +66,39 @@ assert.ok(orphan in finalSeen, "a row that left the feed is history: regroup nev
 assert.ok([...upserts.keys()].every((k) => k in finalSeen), "every emitted key is tracked");
 console.log(`upserts ${upserts.size}, deletes ${deletes.length}, state keys ${Object.keys(finalSeen).length}`);
 console.log("MIGRATION REPLAY ASSERTIONS PASSED");
+
+// ---- Scenario B: Franklin abandoned mid-county by a failed page, then a fresh cycle -------------------------
+// Prior First Seen is 2026-09-20 (== baseline) so a wrongly defaulted "today" (> baseline, sale months old)
+// would be stamped LATE-POSTED, whereas a correctly carried date is not.
+const seenB: Record<string, string> = Object.fromEntries([...oldKeys, orphan].map((k) => [k, "2026-09-20"]));
+type StateB = { v: number; baselineDate?: string; seen: Record<string, string>; carry?: Record<string, string>; cycle?: { date: string; countyIdx: number; page: number } };
+let stB: StateB = { v: 1, baselineDate: "2026-09-20", seen: seenB };
+const changesB: Change[] = [];
+// cycle 1: run Franklin page 0 only, then pretend the next Franklin page threw (county advanced, as the catch does)
+const first = (await worker.run("countySalesSync", { state: stB }, { concreteOutput: true })) as Result & { nextUserContext: StateB };
+changesB.push(...first.changes);
+stB = first.nextUserContext;
+assert.ok(stB.cycle && stB.cycle.countyIdx === 0, "expected to still be inside Franklin after page 0");
+stB.cycle = { date: stB.cycle.date, countyIdx: 1, page: 0 };
+for (let i = 0; i < 50; i++) {
+  const r = (await worker.run("countySalesSync", { state: stB }, { concreteOutput: true })) as Result & { nextUserContext: StateB };
+  changesB.push(...r.changes);
+  stB = r.nextUserContext;
+  if (!r.hasMore) break;
+}
+// cycle 2: a fresh full cycle from the persisted state
+for (let i = 0; i < 50; i++) {
+  const r = (await worker.run("countySalesSync", { state: stB }, { concreteOutput: true })) as Result & { nextUserContext: StateB };
+  changesB.push(...r.changes);
+  stB = r.nextUserContext;
+  if (!r.hasMore) break;
+}
+const delB = new Set(changesB.filter((c) => c.type === "delete").map((c) => c.key));
+const upB = changesB.filter((c) => c.type !== "delete" && c.key.startsWith("Franklin|"));
+const anchorB = upB.filter((c) => c.key === anchor).at(-1)!;
+console.log(`scenario B: deletes ${delB.size}, anchor First Seen ${/\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(anchorB.properties!["First Seen"]))?.[0]}, carry left ${JSON.stringify(stB.carry ?? {})}`);
+assert.equal(delB.size, 5, "all 5 stale rows must be retired across the two cycles");
+assert.equal(/\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(anchorB.properties!["First Seen"]))?.[0], "2026-09-20", "carry must survive an abandoned county");
+assert.ok(!upB.some((c) => txt(c.properties!.Flags).includes("LATE-POSTED")), "no false LATE-POSTED after an abandoned county");
+assert.deepEqual(Object.keys(stB.carry ?? {}), [], "carry is consumed once every row is written");
+console.log("SCENARIO B ASSERTIONS PASSED");

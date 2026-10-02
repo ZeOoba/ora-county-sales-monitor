@@ -119,8 +119,6 @@ interface CycleState {
   date: string; // cycle run date (UTC)
   countyIdx: number;
   page: number;
-  /** Regroup carry for the county in progress: new comp key -> First Seen inherited from a retired key. */
-  carry?: Record<string, string>;
   /** Regroup deletes waiting for the upsert of their replacement key. */
   pending?: Record<string, string[]>;
 }
@@ -130,6 +128,11 @@ export interface SyncState {
   baselineDate?: string;
   /** comp key → first-seen date. Pruned to the lookback window at cycle end. */
   seen: Record<string, string>;
+  /**
+   * Regroup carry: new comp key -> First Seen inherited from a retired key, kept until the row is actually
+   * upserted (a county left mid-way by a failed page must not lose it). Pruned with the window.
+   */
+  carry?: Record<string, string>;
   cycle?: CycleState;
 }
 
@@ -259,9 +262,10 @@ export async function processCounty(
   return p;
 }
 
-function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string, carry?: Record<string, string>) {
+function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string) {
   const key = transactionKey(c.county, t);
-  const firstSeen = st.seen[key] ?? carry?.[key] ?? today;
+  const firstSeen = st.seen[key] ?? st.carry?.[key] ?? today;
+  if (st.carry) delete st.carry[key];
   st.seen[key] = firstSeen;
   const postBaseline = !!st.baselineDate && firstSeen > st.baselineDate;
   const lag = postBaseline ? daysBetween(t.saleDate, firstSeen) : null;
@@ -378,10 +382,10 @@ worker.sync("countySalesSync", {
         if (cyc.page === 0 && c.deedGroups) {
           // Plan once per county. Stale keys stay in `seen` (they still exist in Notion) until their delete is
           // emitted: with the replacement's upsert, or right now when there is no replacement (out of scope).
-          cyc.carry = {};
+          st.carry ??= {};
           cyc.pending = {};
           for (const plan of planRegroup(c.county, txns, dropped, st.seen)) {
-            for (const nk of plan.carryTo) cyc.carry[nk] = plan.carry;
+            for (const nk of plan.carryTo) st.carry[nk] ??= plan.carry;
             if (plan.anchor === null) {
               for (const key of plan.stale) {
                 changes.push({ type: "delete", key });
@@ -398,7 +402,7 @@ worker.sync("countySalesSync", {
             delete st.seen[stale];
           }
           if (cyc.pending) delete cyc.pending[key];
-          changes.push(compUpsert(c, t, st, today, cyc.carry));
+          changes.push(compUpsert(c, t, st, today));
         }
         const done = (cyc.page + 1) * PAGE >= txns.length;
         // Anything still pending at the end of the county (replacement never emitted) is simply replanned next
@@ -422,10 +426,19 @@ worker.sync("countySalesSync", {
       const saleDate = k.split("|")[2] ?? "";
       if (saleDate >= pruneBefore) seen[k] = v;
     }
+    const carry: Record<string, string> = {};
+    for (const [k, v] of Object.entries(st.carry ?? {})) {
+      if ((k.split("|")[2] ?? "") >= pruneBefore) carry[k] = v;
+    }
     return {
       changes,
       hasMore: false,
-      nextState: { v: 1, baselineDate: st.baselineDate ?? today, seen } satisfies SyncState,
+      nextState: {
+        v: 1,
+        baselineDate: st.baselineDate ?? today,
+        seen,
+        carry: Object.keys(carry).length ? carry : undefined,
+      } satisfies SyncState,
     };
   },
 });
