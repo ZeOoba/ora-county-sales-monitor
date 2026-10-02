@@ -7,7 +7,11 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "test": "tsx --test test/rules.test.ts test/transfer.test.ts",
-    "simulate": "tsx test/simulate.ts"
+    "simulate": "tsx test/simulate.ts",
+    "carry": "tsx test/carry.ts",
+    "migrate": "tsx test/migrate.ts",
+    "degraded": "tsx test/degraded.ts",
+    "measure": "tsx test/measure.ts"
   },
   "engines": {
     "node": ">=22.0.0",
