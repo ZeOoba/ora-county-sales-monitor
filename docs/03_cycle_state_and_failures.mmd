@@ -1,0 +1,24 @@
+%% Scheduling, execute-chain state machine and failure paths (index.ts:354-487)
+flowchart TD
+  T["Schedule tick every 7d - two independent syncs"] --> C1["countySalesSync execute chain"]
+  T --> C2["countySalesCoverageSync execute chain"]
+  C1 --> P1{"countyIdx < 3 ?"}
+  P1 -- yes --> PULL["processCounty (memo hit only if same process within 15 min)"]
+  PULL -- throws --> LOG["console.error only; county skipped; NO row written; retry = next 7d tick"]
+  PULL -- skipComps --> LOG2["emit nothing for county (Franklin degraded)"]
+  PULL -- ok --> PLAN["page 0 and deedGroups: planRegroup, stash pending deletes in cycle state"]
+  PLAN --> EMIT["emit slice of 100 upserts; deletes ride with anchor upsert"]
+  EMIT -- more pages --> P1
+  EMIT -- done --> P1
+  LOG --> P1
+  LOG2 --> P1
+  P1 -- no --> CLOSE["prune seen/carry to window - 30d; baselineDate set once; hasMore=false"]
+  C2 --> P2{"idx < 3 ?"}
+  P2 -- yes --> CPULL["processCounty again (usually a SECOND full pull; separate execution)"]
+  CPULL -- ok --> COK["row OK or WARN"]
+  CPULL -- throws --> CERR["row ERROR (msg cut to 1900 chars)"]
+  COK --> P2
+  CERR --> P2
+  P2 -- no --> TIERC["emit 4 static NO PUBLIC SALE PRICE rows; end"]
+  NOTE["Gap: comps failure is log-only. Coverage re-pulls independently so its status can disagree with comps. No retry or backoff anywhere."]
+  LOG -.-> NOTE

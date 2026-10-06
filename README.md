@@ -10,7 +10,7 @@ The worker defines two syncs, and each writes to its own Notion-managed database
 
 Because the full window is re-pulled each cycle, late-posted deeds are caught. Persistent sync state records each key's first-seen date. A deed first seen more than 30 days after its sale date, on any cycle after the baseline, is flagged `LATE-POSTED`. The `Days to First Seen` column measures each county's recording lag directly.
 
-`countySalesCoverageSync` writes to **County Sales Coverage (Worker)**, with one row per county per cycle. Each row carries a status (OK / WARN / ERROR / NO PUBLIC SALE PRICE), raw and transaction counts, the clean-row count, the NONARMS count, median $/SF, the newest sale date and the newest county entry date. The four Tier C counties get a structural-absence line every cycle. A failed county is recorded as ERROR here instead of disappearing.
+`countySalesCoverageSync` writes to **County Sales Coverage (Worker)**, with one row per county per cycle. Each row carries a status (OK / WARN / ERROR / NO PUBLIC SALE PRICE), raw and transaction counts, the clean-row count, the NONARMS count, median $/SF (RATIO-REVIEW rows excluded), the newest sale date and the newest county entry date. The four Tier C counties get a structural-absence line every cycle. A failed county is recorded as ERROR here instead of disappearing.
 
 ## Doctrine carried (all from the skill; not re-derived)
 
@@ -18,28 +18,34 @@ Because the full window is re-pulled each cycle, late-posted deeds are caught. P
 |---|---|
 | SF cap | < 150,000 SF where SF is published. Rows with unpublished SF are kept and flagged `SF-UNPUBLISHED`. |
 | Exclusions | Government/exempt only: Baltimore `EXCLASS`, Polk DOR "Government or Exempt". Institutional buyers are kept. |
-| NONARMS (flagged, never dropped) | Price null, $0 or < $25,000; price/assessed outside 0.5–4.0x; shared surname or entity stem (Polk only, where a seller is published); Polk DOR non-market quality classes. |
+| NONARMS (flagged, never dropped) | Price null, $0 or < $25,000; shared surname or entity stem (Polk only, where a seller is published; an inferred Franklin prior owner never counts); Polk DOR non-market quality classes. |
+| `RATIO-REVIEW` | Price/assessed outside 0.5–4.0x as the only signal (a stale assessed value can trip it on a genuine sale). The row keeps its $/SF but is excluded from the coverage median until a human validates it; `Coverage Notes` count these rows. If another NONARMS signal is present the row is NONARMS instead. |
 | `CONTRACT-SALE` | Polk `instrument = Contract`. |
-| Multi-parcel | Polk `gps`: SF is summed from the inventory export. If any member is missing, SF is unknown (`SF-INCOMPLETE`), never a partial sum. Franklin and Baltimore: grouped on (date, price, buyer) and flagged `MULTI-PARCEL-INFERRED`. |
+| Multi-parcel | Polk `gps`: SF is summed from the inventory export. If any member is missing, SF is unknown (`SF-INCOMPLETE`), never a partial sum. Franklin: grouped by Tax Accounting deed number (`MULTI-PARCEL`); sales with no deed match fall back to grouping on (date, price, buyer) and are flagged `MULTI-PARCEL-INFERRED`. Baltimore: grouped on (date, price, buyer), flagged `MULTI-PARCEL-INFERRED`. |
 | $/SF | Blank unless price and SF are both real and the row carries none of NONARMS, CONTRACT-SALE or SF-INCOMPLETE. Never zero, never imputed. |
 | `ORA-AFFILIATED` | Buyer or seller matches Oxford, Goldberg or FJ&S. |
 | Use codes | Franklin DTE 3xx. Baltimore CIUSE 50000/50710/51000/52000/55000. Polk occupancy 46/25C/20A/48/44/20B. |
 
 ## Known limits (deliberate in v1)
 
-- **Franklin seller is "not published."** The Tax Accounting `Transfer*.txt` file (43 MB, monthly, lags the GIS layer by about a month) is not ingested. Buyer is the current owner of record.
+- **Franklin publishes no grantor.** The Tax Accounting `Transfer*.txt` file (43 MB, monthly, lags the GIS layer by about a month) is ingested: it supplies the deed number, parcel count and instrument, and `Seller` is the **inferred** prior owner, not a published grantor (it never drives NONARMS or ORA-AFFILIATED). Buyer is the current owner of record. Sales dated after the latest drop are expected to be unmatched.
+- **Degraded Franklin pull emits no comps.** If the transfer file is unavailable or too many sales fail to match (more than max(2, 10%)), Franklin comps are skipped for that cycle (grouping would otherwise revert to inference and recreate retired rows) and the coverage row shows WARN. Rows already in Notion are untouched.
+- **A failed comps pull is log-only and there is no retry.** The coverage sync re-pulls independently and records ERROR, so the two syncs can disagree for a cycle. The next 7-day tick is the retry.
 - **Franklin `SALEDATE` holds only the last sale (G7).** A parcel that sold twice in the window appears once.
 - **Baltimore `TRADATE` lags recording by 4+ months.** Judge regressions by `Newest Sale Date` on the coverage rows, not by row count.
 - **Baltimore `CONVEY1` is stored raw in `Validity Code`.** It is undecoded publicly, so it is never used as a flag on its own.
 - **Polk 25D Flex and 46A Cold Storage are not in the ratified occupancy list,** so they are excluded pending ratification.
+- **Regroups and First Seen.** When deed data re-groups a multi-parcel sale, the stale row key is deleted and the replacement inherits its First Seen (`carry` in sync state), so a regroup never stamps LATE-POSTED.
 - **No email.** Workers have no Outlook path. The monthly digest is a separate reader of these databases.
 
 ## Deploy (Claude Code / WSL2 surface)
 
+Requires Node >= 22 and npm >= 10.9.2 (`package.json` engines).
+
 ```bash
 curl -fsSL https://ntn.dev | bash        # installs the ntn CLI
 npm install
-npm run check && npm test                 # typecheck + 12 rule tests
+npm run check && npm test                 # typecheck (src/) + 38 offline tests
 npm run simulate                          # full live cycle through the SDK handler; writes nothing to Notion
 ntn workers deploy                        # prompts for Notion workspace auth; creates both databases
 ntn workers sync trigger countySalesSync --preview
@@ -68,3 +74,58 @@ Re-baselining resets the first-seen dates, so the next cycle becomes a new basel
 **Schema changes migrate the managed database on deploy and can drop data.** Review any change to `schema.properties` before redeploying.
 
 **Never rename a county's `county` label.** It is part of the upsert key, and renaming it would duplicate every row for that county.
+
+## Development scripts
+
+| Script | Network | Purpose |
+|---|---|---|
+| `npm run check` | none | `tsc --noEmit` on `src/` (tests are not type-checked) |
+| `npm test` | none | 38 `node:test` tests: `test/rules.test.ts` (14), `test/transfer.test.ts` (24) |
+| `npm run carry` | none | First Seen carry across a regroup with an abandoned page (synthetic county) |
+| `npm run simulate`, `migrate`, `degraded`, `measure` | **live county endpoints** | Full cycle through the SDK handler, first post-deploy replay, degraded-pull behaviour, request/byte measurement. Read-only; they write nothing to Notion. Do not run in CI. |
+
+## Diagrams
+
+Full set in [`docs/diagrams.md`](docs/diagrams.md) (sources: `docs/*.mmd`): [architecture](docs/01_architecture.mmd), [data flow](docs/02_data_flow.mmd), [cycle state and failure paths](docs/03_cycle_state_and_failures.mmd). Agent/contributor notes: [`AGENTS.md`](AGENTS.md).
+
+```mermaid
+%% Architecture - ora-county-sales-monitor (derived from code; no prior diagram existed)
+flowchart LR
+  subgraph SRC["Public county sources (no auth, no retries)"]
+    FGIS["Franklin OH ArcGIS Parcel_Features/0<br/>franklin.ts:19"]
+    FAUD["Franklin Auditor Tab-Delimited.zip (~121MB)<br/>Range reads: tail + Transfer*.txt<br/>transferFetch.ts"]
+    BST["MD MdProperty MapServer/0<br/>baltimore.ts:15"]
+    BCO["bcgis Property/MapServer/1 owner join<br/>baltimore.ts:16"]
+    PSL["Polk assessor sales CSV<br/>polk.ts:15"]
+    PIN["Polk inventory CSV (only if multi-parcel)<br/>polk.ts:16"]
+  end
+  subgraph WRK["Notion Worker runtime (src/index.ts)"]
+    HTTP["http.ts getText / arcgisQuery / parseCsv"]
+    PACE["pacer countyGis 4 req/s<br/>index.ts:115"]
+    ADP["CountyAdapter.pull x3<br/>counties/*.ts"]
+    MEMO["pullMemo in-process 15 min<br/>index.ts:235"]
+    RULES["rules.ts rollUp + classify + key"]
+    S1["countySalesSync 7d incremental<br/>index.ts:354"]
+    S2["countySalesCoverageSync 7d incremental<br/>index.ts:451"]
+    ST[("Sync state: seen / carry / cycle")]
+  end
+  subgraph NTN["Notion managed DBs"]
+    DB1[("County Sales Comps (Worker)<br/>key County|Parcel|Date|Price")]
+    DB2[("County Sales Coverage (Worker)<br/>key County|State|RunDate")]
+  end
+  EXT["Monthly digest task + KB comps<br/>OUTSIDE this repo"]
+  FGIS --> HTTP
+  FAUD --> HTTP
+  BST --> HTTP
+  BCO --> HTTP
+  PSL --> HTTP
+  PIN --> HTTP
+  HTTP --> PACE --> ADP --> MEMO --> RULES
+  RULES --> S1
+  RULES --> S2
+  S1 <--> ST
+  S1 --> DB1
+  S2 --> DB2
+  DB1 -.read.-> EXT
+  DB2 -.read.-> EXT
+```

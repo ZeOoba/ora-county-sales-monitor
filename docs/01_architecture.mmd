@@ -1,0 +1,39 @@
+%% Architecture - ora-county-sales-monitor (derived from code; no prior diagram existed)
+flowchart LR
+  subgraph SRC["Public county sources (no auth, no retries)"]
+    FGIS["Franklin OH ArcGIS Parcel_Features/0<br/>franklin.ts:19"]
+    FAUD["Franklin Auditor Tab-Delimited.zip (~121MB)<br/>Range reads: tail + Transfer*.txt<br/>transferFetch.ts"]
+    BST["MD MdProperty MapServer/0<br/>baltimore.ts:15"]
+    BCO["bcgis Property/MapServer/1 owner join<br/>baltimore.ts:16"]
+    PSL["Polk assessor sales CSV<br/>polk.ts:15"]
+    PIN["Polk inventory CSV (only if multi-parcel)<br/>polk.ts:16"]
+  end
+  subgraph WRK["Notion Worker runtime (src/index.ts)"]
+    HTTP["http.ts getText / arcgisQuery / parseCsv"]
+    PACE["pacer countyGis 4 req/s<br/>index.ts:115"]
+    ADP["CountyAdapter.pull x3<br/>counties/*.ts"]
+    MEMO["pullMemo in-process 15 min<br/>index.ts:235"]
+    RULES["rules.ts rollUp + classify + key"]
+    S1["countySalesSync 7d incremental<br/>index.ts:354"]
+    S2["countySalesCoverageSync 7d incremental<br/>index.ts:451"]
+    ST[("Sync state: seen / carry / cycle")]
+  end
+  subgraph NTN["Notion managed DBs"]
+    DB1[("County Sales Comps (Worker)<br/>key County|Parcel|Date|Price")]
+    DB2[("County Sales Coverage (Worker)<br/>key County|State|RunDate")]
+  end
+  EXT["Monthly digest task + KB comps<br/>OUTSIDE this repo"]
+  FGIS --> HTTP
+  FAUD --> HTTP
+  BST --> HTTP
+  BCO --> HTTP
+  PSL --> HTTP
+  PIN --> HTTP
+  HTTP --> PACE --> ADP --> MEMO --> RULES
+  RULES --> S1
+  RULES --> S2
+  S1 <--> ST
+  S1 --> DB1
+  S2 --> DB2
+  DB1 -.read.-> EXT
+  DB2 -.read.-> EXT
