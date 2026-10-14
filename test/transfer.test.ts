@@ -31,7 +31,7 @@ test("parcel10 strips quotes and the -00 suffix", () => {
 });
 
 test("scanner keeps only wanted parcels, across arbitrary chunk boundaries, with BOM and CRLF", () => {
-  const text = `﻿${HDR}\r\n${line("010-000001-00", "12/02/2021", "219012694", "0.00", "2", "CAUTIOUS CARROT LLC", "GW")}\r\n${line("010-000002-00", "01/06/1987", "", "45000.00", "1", "CLEARY GEORGE R &", "")}\r\n`;
+  const text = `\uFEFF${HDR}\r\n${line("010-000001-00", "12/02/2021", "219012694", "0.00", "2", "CAUTIOUS CARROT LLC", "GW")}\r\n${line("010-000002-00", "01/06/1987", "", "45000.00", "1", "CLEARY GEORGE R &", "")}\r\n`;
   const s = scan(text, ["010-000001"]);
   assert.equal(s.rows, 2);
   assert.equal(s.badLines, 0);
