@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Read-only: this workflow only type-checks and tests. It never deploys the Worker
+# (deploys are a manual `ntn workers deploy` from a developer machine).
+permissions:
+  contents: read
+
+# Supersede stale runs on the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # package.json engines.node is >=22.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run check
+
+      # Offline by construction: test/rules.test.ts and test/transfer.test.ts exercise pure
+      # functions over inline fixtures and make no county or Notion calls. The live-pulling
+      # scripts (simulate, carry, migrate, degraded, measure) are deliberately NOT run in CI.
+      - name: Run tests
+        run: npm test
