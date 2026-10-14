@@ -34,6 +34,9 @@ jobs:
       - name: Type check
         run: npm run check
 
+      - name: Lint
+        run: npm run lint
+
       # Offline by construction: test/rules.test.ts and test/transfer.test.ts exercise pure
       # functions over inline fixtures and make no county or Notion calls. The live-pulling
       # scripts (simulate, carry, migrate, degraded, measure) are deliberately NOT run in CI.

@@ -6,6 +6,7 @@
   "scripts": {
     "build": "tsc",
     "check": "tsc --noEmit",
+    "lint": "eslint src test",
     "test": "tsx --test test/rules.test.ts test/transfer.test.ts",
     "simulate": "tsx test/simulate.ts",
     "carry": "tsx test/carry.ts",
@@ -18,9 +19,12 @@
     "npm": ">=10.9.2"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.9.0",
+    "eslint": "^9.39.5",
     "tsx": "^4.20.6",
-    "typescript": "^5.8.0"
+    "typescript": "^5.8.0",
+    "typescript-eslint": "^8.71.2"
   },
   "dependencies": {
     "@notionhq/workers": ">=0.0.0"
