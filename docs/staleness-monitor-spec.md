@@ -19,6 +19,10 @@ Read-only. Never writes the Worker databases (the Worker owns them).
 
 ## Checks, per county, using the newest coverage row by `Run Date`
 
+Blank fields: an `ERROR` row carries no `Newest Sale Date` or `Transactions` (`coverageUpsert` passes
+only notes, `src/index.ts:473-476`). Checks 3 and 4 therefore read the newest NON-ERROR row for those
+fields; checks 1 and 2 read the newest row of any status.
+
 1. **Worker alive:** newest `Run Date` older than 10 days (cycle is 7d) -> ALERT "Worker not running".
 2. **Status:** `ERROR` on the newest row -> ALERT; two consecutive `ERROR` -> escalate in subject.
 3. **Sale-date staleness:** `today - Newest Sale Date` exceeds the county's lag allowance:
@@ -49,7 +53,10 @@ Newest Sale Date, allowance, days over. Same double-fire guard and pre-send Sent
 
 ## Cadence and pause-awareness
 
-Weekly, Wednesday 10:30 ET (after the Worker's cycle; clear of the 05:00-09:30 pileup).
+Weekly, Wednesday 10:30 ET (clear of the 05:00-09:30 pileup). The Worker's cycle has no fixed weekday:
+its syncs use the interval `schedule: "7d"` (`src/index.ts:359`, `:454`), so cycle start drifts with
+deploys and manual triggers. Do not assume this runs "after" a cycle; check 1 (newest `Run Date`) is what
+ties the monitor to the Worker's actual cadence.
 Pause-aware like `ora-full-gate-weekly`: skip silently when the fleet is paused.
 Not claim-bearing (read-only). Model tag required at registration.
 

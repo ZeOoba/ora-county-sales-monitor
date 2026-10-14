@@ -58,12 +58,16 @@ So any design that persists pulled rows in state rests on an unpublished limit. 
 E now, plus the staleness monitor (docs/staleness-monitor-spec.md), then decide on C only if the
 measurements show the second Franklin pull is a real cost or the disagreement recurs. C is the only
 option that fixes both problems and it is a contract change for the digest, which is Gabriel's call.
+
 ## Retry/backoff (proposal only, NOT implemented, needs a yes)
 
 Rate-limit math from what is verifiable: all county requests go through
 `worker.pacer("countyGis", { allowedRequests: 4, intervalMs: 1000 })` (`src/index.ts:115`), i.e. a hard
-ceiling of 4 requests per second per the pacer, so a retry cannot exceed that rate by construction; it
-costs wall-clock time, not rate-limit headroom. The added load of a retry is
+ceiling of 4 requests per second, so a retry cannot exceed that rate by construction; it costs
+wall-clock time, not rate-limit headroom. The pacer is SHARED by both syncs and "the server apportions
+the budget evenly across all syncs that use it" (`.agents/INSTRUCTIONS.md:166`), so while both are
+active each gets about 2 req/s, not 4. Size any retry/backoff wall-clock against ~2 req/s per sync.
+(The comment at `src/index.ts:114`, "one budget shared by every request in the cycle", misses this.) The added load of a retry is
 (requests per county pull) x (re-attempts), and requests-per-pull is NOT recorded anywhere in the repo.
 Measure it first (count paced calls per county in `test/measure.ts`), then size the re-attempt cap and
 backoff so a worst-case retry stays well inside the unknown per-execute duration limit above.
