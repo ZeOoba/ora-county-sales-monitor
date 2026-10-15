@@ -38,6 +38,11 @@ for (const c of c1.all) {
   const k = c.key.split("|")[0];
   byCounty.set(k, [...(byCounty.get(k) ?? []), c]);
 }
+// Cycle 2 asserts exactly one LATE-POSTED key, so a county missing from cycle 1 (its pull failed or was skipped
+// as degraded) would surface there as a wall of false late keys. Fail here, with the cause, instead.
+for (const county of ["Franklin", "Baltimore County", "Polk"]) {
+  assert.ok(byCounty.has(county), `${county} emitted no rows in cycle 1 (pull failed or degraded); rerun`);
+}
 console.log(`comps cycle: ${c1.calls} executes, ${c1.all.length} rows, ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 for (const [k, rows] of byCounty) {
   const psf = rows.map((r) => Number(txt(r.properties["Price PSF"]))).filter((x) => x > 0).sort((a, b) => a - b);
@@ -65,7 +70,16 @@ globalThis.Date = class extends RealDate {
   constructor(...a: ConstructorParameters<typeof Date>) { super(...(a.length ? a : [Date.now()])); }
   static now() { return realNow() + 7 * 86_400_000; }
 } as DateConstructor;
-const victim = keys.find((k) => k.split("|")[2] < new RealDate(realNow() - 60 * 86_400_000).toISOString().slice(0, 10))!;
+// The victim must still be inside the cycle-2 window (a 365-day window that has rolled forward 7 days) and old
+// enough to read as late. Pick a plain single-parcel key from the middle of that band; taking the oldest key
+// in the window picks a sale that rolls out of it within a week, which breaks the assertion below.
+const isoAgo = (days: number) => new RealDate(realNow() - days * 86_400_000).toISOString().slice(0, 10);
+const [bandFrom, bandTo] = [isoAgo(340), isoAgo(60)];
+const band = keys
+  .filter((k) => !k.split("|")[1].includes("+") && k.split("|")[2] >= bandFrom && k.split("|")[2] < bandTo)
+  .sort((a, b) => a.split("|")[2].localeCompare(b.split("|")[2]) || a.localeCompare(b));
+assert.ok(band.length > 0, `no cycle-1 key dated ${bandFrom}..${bandTo} to use as the late-posted victim`);
+const victim = band[Math.floor(band.length / 2)];
 const st2 = structuredClone(st);
 delete st2.seen[victim];
 const c2 = await cycle("countySalesSync", st2);
