@@ -85,7 +85,7 @@ export function parseZipDirectory(tail: Uint8Array, totalSize: number): Map<stri
 export const isTransferEntry = (name: string) => /^Transfer[^/\\]*\.txt$/i.test(name);
 
 /** Newest "YYYY-MM-DD Tax Accounting" folder in a year's directory listing, or null. */
-export function newestTaxAccountingFolder(listingHtml: string, year: number): { date: string; url: string } | null {
+export function newestTaxAccountingFolder(listingHtml: string, _year: number): { date: string; url: string } | null {
   const re = /HREF="([^"]*\/(\d{4}-\d{2}-\d{2})%20Tax%20Accounting\/)"/gi;
   let best: { date: string; path: string } | null = null;
   for (const m of listingHtml.matchAll(re)) {
@@ -132,7 +132,7 @@ export class TransferScanner {
   }
 
   private line(raw: string): void {
-    const line = raw.replace(/\r$/, "").replace(/^﻿/, "");
+    const line = raw.replace(/\r$/, "").replace(/^\uFEFF/, "");
     if (!line) return;
     if (!this.cols) {
       const f = line.split("\t");
