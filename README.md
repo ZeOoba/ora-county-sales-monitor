@@ -17,7 +17,7 @@ Because the full window is re-pulled each cycle, late-posted deeds are caught. P
 | Rule | Implementation |
 |---|---|
 | SF cap | < 150,000 SF where SF is published. Rows with unpublished SF are kept and flagged `SF-UNPUBLISHED`. |
-| Exclusions | Government/exempt only: Baltimore `EXCLASS`, Polk DOR "Government or Exempt". Institutional buyers are kept. |
+| Exclusions | Government/exempt only: Baltimore `EXCLASS`, Polk DOR "Government or Exempt", Franklin by current-owner name (state, city, county, authorities, public colleges and schools; the parcel layer has no exempt field). A Franklin deed with any government parcel is dropped whole. Churches, other nonprofits and private institutions are kept, as are institutional buyers. |
 | NONARMS (flagged, never dropped) | Price null, $0 or < $25,000; shared surname or entity stem (Polk only, where a seller is published; an inferred Franklin prior owner never counts); Polk DOR non-market quality classes. |
 | `RATIO-REVIEW` | Price/assessed outside 0.5–4.0x as the only signal (a stale assessed value can trip it on a genuine sale). The row keeps its $/SF but is excluded from the coverage median until a human validates it; `Coverage Notes` count these rows. If another NONARMS signal is present the row is NONARMS instead. |
 | `CONTRACT-SALE` | Polk `instrument = Contract`. |
@@ -35,6 +35,7 @@ Because the full window is re-pulled each cycle, late-posted deeds are caught. P
 - **Baltimore `TRADATE` lags recording by 4+ months.** Judge regressions by `Newest Sale Date` on the coverage rows, not by row count.
 - **Baltimore `CONVEY1` is stored raw in `Validity Code`.** It is undecoded publicly, so it is never used as a flag on its own.
 - **Polk 25D Flex and 46A Cold Storage are not in the ratified occupancy list,** so they are excluded pending ratification.
+- **Franklin government filter is a name heuristic, best effort** (`src/counties/exempt.ts`). Names carrying a private-entity suffix (LLC, INC, LP, ... and a trailing CO) or a church/ministry/foundation word are never excluded. A public body named without the usual words slips through, a private college is not recognised as public, a public body whose name contains a guard word (for example "Chapel Hill Township Trustees") is kept, and a suffix-less private name that happens to read like a public body (for example "STATE OF THE ART STORAGE") would be dropped. Rows written before the filter existed are left in place and stop updating; the Coverage Notes line `N government/public-institution sale(s) excluded.` shows the per-cycle count.
 - **Regroups and First Seen.** When deed data re-groups a multi-parcel sale, the stale row key is deleted and the replacement inherits its First Seen (`carry` in sync state), so a regroup never stamps LATE-POSTED.
 - **No email.** Workers have no Outlook path. The monthly digest is a separate reader of these databases.
 

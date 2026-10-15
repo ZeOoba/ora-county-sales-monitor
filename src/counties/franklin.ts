@@ -2,6 +2,7 @@ import { arcgisQuery, num, str } from "../http.js";
 import type { ParcelSale } from "../rules.js";
 import { enrichFranklin } from "../transfer.js";
 import { loadFranklinTransfers } from "../transferFetch.js";
+import { dropGovernmentSales } from "./exempt.js";
 import type { CountyAdapter } from "./types.js";
 
 /**
@@ -92,8 +93,13 @@ export const franklin: CountyAdapter = {
         ).slice(0, 600),
       );
     }
+    // Government / public-institution owners (skill step 3). Runs AFTER enrichment on purpose: the deed
+    // numbers attached above are what let a government parcel take its whole deed with it, and the degradation
+    // thresholds above are computed on the unfiltered sales so an exclusion can never trip a false WARN.
+    const { kept, excludedSales } = dropGovernmentSales(rows);
+    notes.push(`${excludedSales} government/public-institution sale(s) excluded.`);
     return {
-      rows,
+      rows: kept,
       meta: { rawCount: attrs.length, maxSaleDate: maxSale, notes, warn, skipComps },
     };
   },
