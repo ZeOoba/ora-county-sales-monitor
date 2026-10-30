@@ -102,7 +102,7 @@ export class SdfScanner {
 
 const unquote = (c: string) => (c.length >= 2 && c.startsWith('"') && c.endsWith('"') ? c.slice(1, -1) : c);
 
-/** Indiana DLGF Code List 1 industrial building classes in scope (land, special-purpose, terminals,
+/** Indiana DLGF Code List 1 industrial building classes in scope, ratified by Gabriel 2026-10-30 (land, special-purpose, terminals,
  *  extraction, grain and leasehold improvements excluded — mirror of the other counties' use-code lists). */
 export const IN_CLASSES: Record<string, string> = {
   "330": "Industrial medium manufacturing & assembly",
