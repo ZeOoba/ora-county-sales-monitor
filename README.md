@@ -1,6 +1,6 @@
 # ORA County Sales Monitor — Notion Worker
 
-This worker is a hosted version of the `county-sales-monitor` skill (v0.5), covering the pull, filter and format stages for the four Tier A counties: Franklin OH, Baltimore Co MD, Polk IA and Cook IL. It runs on Notion's infrastructure on a weekly schedule, with no dependency on the Desktop app or the scheduler fleets.
+This worker is a hosted version of the `county-sales-monitor` skill (v0.5), covering the pull, filter and format stages for the Tier A counties: Franklin OH, Baltimore Co MD, Polk IA, Cook IL and the six Indianapolis-cluster counties (Marion, Hamilton, Boone, Hendricks, Johnson, Hancock IN). It runs on Notion's infrastructure on a weekly schedule, with no dependency on the Desktop app or the scheduler fleets.
 
 ## What it does
 
@@ -38,6 +38,7 @@ Because the full window is re-pulled each cycle, late-posted deeds are caught. P
 - **Franklin government filter is a name heuristic, best effort** (`src/counties/exempt.ts`). Names carrying a private-entity suffix (LLC, INC, LP, ... and a trailing CO) or a church/ministry/foundation word are never excluded. A public body named without the usual words slips through, a private college is not recognised as public, a public body whose name contains a guard word (for example "Chapel Hill Township Trustees") is kept, and a suffix-less private name that happens to read like a public body (for example "STATE OF THE ART STORAGE") would be dropped. Rows written before the filter existed are left in place and stop updating; the Coverage Notes line `N government/public-institution sale(s) excluded.` shows the per-cycle count.
 - **Regroups and First Seen.** When deed data re-groups a multi-parcel sale, the stale row key is deleted and the replacement inherits its First Seen (`carry` in sync state), so a regroup never stamps LATE-POSTED.
 - **Cook IL (Assessor open data, Socrata).** Industrial building classes 5-93, 5-83, 6-63, 6-73, 8-93 only (land, minor improvements and condo units excluded). Buyer and seller are published. Multi-PIN deeds group on `doc_no`, and the full deed PIN list is fetched for deeds that span non-industrial PINs. Building SF and the ratio-test value come from the Commercial Valuation dataset (all rows for a keypin and year merged). SF is published only when every building PIN on the deed is valued and every valuation group lies wholly inside the deed; otherwise it is unknown, and the cap uses the SF of groups wholly inside the deed or of any single touched valuation group over the cap; valuation groups from different years that share PINs are never summed. The reassessment year publishes SF before market value, so a group borrows the newest earlier year's value when its PIN set is unchanged (the Source column names both years). The Assessed Value column holds the Assessor's market value for Cook, not the 25%-level assessed value. Sale dates lag recording ~3 months. Government buyers are not screened beyond the class filter.
+- **Indiana (statewide sales-disclosure file, STATS Indiana `SDF_<year>.zip`).** One shared load serves six county adapters (`Marion IN` ... `Hancock IN`): the three zip entries are streamed over HTTP Range for every year the window touches (~67 MB compressed for 2025+2026), filtered by SDF_ID county prefix, then to disclosures with an industrial building parcel (DLGF classes 330/340/345/346/350/370), and projected to the columns used. Encoding is sniffed per entry (UTF-16 or windows-1252), fields are split on quote-tab-quote (fields contain raw tabs), prices are cents. One sale filed on several forms (shared `Unique_Sales_ID`, `C6_Form_Total` = form N of M) is merged into one transaction over the union of its parcels, each parcel once; the file repeats some parcel and disclosure rows. **Only priced sales are emitted**: a filer can mark Part G confidential, which withholds the price, and those are counted in Coverage Notes instead (12-month window on 2026-10-30: Marion 92 of 103 withheld, Hendricks and Johnson all, Hancock 12 of 13, Boone and Hamilton none; 34 priced comps). Buyer and seller are published. No building SF (SF-UNPUBLISHED, no $/SF) until a county GIS join exists. Assessed Value = land + improvement AV (Indiana assesses at market value-in-use). Coverage WARN when the county's newest received filing (any property class) is more than 45 days old (some counties submit monthly), when kept lines are malformed, or when the current-year zip is not yet published (January), in which case the prior year alone covers the window.
 - **No email.** Workers have no Outlook path. The monthly digest is a separate reader of these databases.
 
 ## Deploy (Claude Code / WSL2 surface)
@@ -47,7 +48,7 @@ Requires Node >= 22 and npm >= 10.9.2 (`package.json` engines).
 ```bash
 curl -fsSL https://ntn.dev | bash        # installs the ntn CLI
 npm install
-npm run check && npm test                 # typecheck (src/) + 73 offline tests
+npm run check && npm test                 # typecheck (src/) + 92 offline tests
 npm run simulate                          # full live cycle through the SDK handler; writes nothing to Notion
 ntn workers deploy                        # prompts for Notion workspace auth; creates both databases
 ntn workers sync trigger countySalesSync --preview
@@ -82,7 +83,7 @@ Re-baselining resets the first-seen dates, so the next cycle becomes a new basel
 | Script | Network | Purpose |
 |---|---|---|
 | `npm run check` | none | `tsc --noEmit` on `src/` (tests are not type-checked) |
-| `npm test` | none | 73 `node:test` tests: `test/rules.test.ts`, `test/transfer.test.ts`, `test/exempt.test.ts`, `test/cook.test.ts` |
+| `npm test` | none | 92 `node:test` tests: `test/rules.test.ts`, `test/transfer.test.ts`, `test/exempt.test.ts`, `test/cook.test.ts`, `test/indiana.test.ts` |
 | `npm run carry` | none | First Seen carry across a regroup with an abandoned page (synthetic county) |
 | `npm run simulate`, `migrate`, `degraded`, `measure` | **live county endpoints** | Full cycle through the SDK handler, first post-deploy replay, degraded-pull behaviour, request/byte measurement. Read-only; they write nothing to Notion. Do not run in CI. |
 
