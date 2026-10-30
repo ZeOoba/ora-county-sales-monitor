@@ -30,7 +30,7 @@ export interface TransferLoad {
   ms: number;
 }
 
-async function range(url: string, spec: string, wait: Waiter): Promise<Response> {
+export async function range(url: string, spec: string, wait: Waiter): Promise<Response> {
   await wait();
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Accept: "*/*", Range: `bytes=${spec}` },
