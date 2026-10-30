@@ -43,18 +43,6 @@ const TIER_C: { county: string; state: string; market: string; reason: string }[
   { county: "Johnson", state: "KS", market: "Kansas City", reason: "Kansas is a non-disclosure state — permanent." },
   { county: "Platte", state: "MO", market: "Kansas City", reason: "Missouri is a non-disclosure state — permanent." },
   { county: "Kent", state: "MI", market: "Grand Rapids MI", reason: "No public sales; Ottawa ECF study is annual only." },
-  {
-    county: "Marion",
-    state: "IN",
-    market: "Indianapolis IN",
-    reason: "Absent from the state sales-disclosure (SDF) weekly file; Indiana files commercial/industrial price confidential.",
-  },
-  {
-    county: "Hamilton",
-    state: "IN",
-    market: "Indianapolis IN",
-    reason: "Indiana SDF files commercial/industrial price confidential (47 of 545 industrial SDFs priced statewide, 2026).",
-  },
 ];
 
 const PAGE = 100;
