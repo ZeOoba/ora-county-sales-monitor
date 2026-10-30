@@ -1,6 +1,6 @@
 # ORA County Sales Monitor — Notion Worker
 
-This worker is a hosted version of the `county-sales-monitor` skill (v0.5), covering the pull, filter and format stages for the three Tier A counties: Franklin OH, Baltimore Co MD and Polk IA. It runs on Notion's infrastructure on a weekly schedule, with no dependency on the Desktop app or the scheduler fleets.
+This worker is a hosted version of the `county-sales-monitor` skill (v0.5), covering the pull, filter and format stages for the four Tier A counties: Franklin OH, Baltimore Co MD, Polk IA and Cook IL. It runs on Notion's infrastructure on a weekly schedule, with no dependency on the Desktop app or the scheduler fleets.
 
 ## What it does
 
@@ -10,7 +10,7 @@ The worker defines two syncs, and each writes to its own Notion-managed database
 
 Because the full window is re-pulled each cycle, late-posted deeds are caught. Persistent sync state records each key's first-seen date. A deed first seen more than 30 days after its sale date, on any cycle after the baseline, is flagged `LATE-POSTED`. The `Days to First Seen` column measures each county's recording lag directly.
 
-`countySalesCoverageSync` writes to **County Sales Coverage (Worker)**, with one row per county per cycle. Each row carries a status (OK / WARN / ERROR / NO PUBLIC SALE PRICE), raw and transaction counts, the clean-row count, the NONARMS count, median $/SF (RATIO-REVIEW rows excluded), the newest sale date and the newest county entry date. The four Tier C counties get a structural-absence line every cycle. A failed county is recorded as ERROR here instead of disappearing.
+`countySalesCoverageSync` writes to **County Sales Coverage (Worker)**, with one row per county per cycle. Each row carries a status (OK / WARN / ERROR / NO PUBLIC SALE PRICE), raw and transaction counts, the clean-row count, the NONARMS count, median $/SF (RATIO-REVIEW rows excluded), the newest sale date and the newest county entry date. The six Tier C counties (including Marion and Hamilton IN) get a structural-absence line every cycle. A failed county is recorded as ERROR here instead of disappearing.
 
 ## Doctrine carried (all from the skill; not re-derived)
 
@@ -37,6 +37,8 @@ Because the full window is re-pulled each cycle, late-posted deeds are caught. P
 - **Polk 25D Flex and 46A Cold Storage are not in the ratified occupancy list,** so they are excluded pending ratification.
 - **Franklin government filter is a name heuristic, best effort** (`src/counties/exempt.ts`). Names carrying a private-entity suffix (LLC, INC, LP, ... and a trailing CO) or a church/ministry/foundation word are never excluded. A public body named without the usual words slips through, a private college is not recognised as public, a public body whose name contains a guard word (for example "Chapel Hill Township Trustees") is kept, and a suffix-less private name that happens to read like a public body (for example "STATE OF THE ART STORAGE") would be dropped. Rows written before the filter existed are left in place and stop updating; the Coverage Notes line `N government/public-institution sale(s) excluded.` shows the per-cycle count.
 - **Regroups and First Seen.** When deed data re-groups a multi-parcel sale, the stale row key is deleted and the replacement inherits its First Seen (`carry` in sync state), so a regroup never stamps LATE-POSTED.
+- **Cook IL (Assessor open data, Socrata).** Industrial building classes 5-93, 5-83, 6-63, 6-73, 8-93 only (land, minor improvements and condo units excluded). Buyer and seller are published. Multi-PIN deeds group on `doc_no`, and the full deed PIN list is fetched for deeds that span non-industrial PINs. Building SF and the ratio-test value come from the Commercial Valuation dataset (all rows for a keypin and year merged). SF is published only when every building PIN on the deed is valued and every valuation group lies wholly inside the deed; otherwise it is unknown, and the cap uses the SF of groups wholly inside the deed or of any single touched valuation group over the cap; valuation groups from different years that share PINs are never summed. The reassessment year publishes SF before market value, so a group borrows the newest earlier year's value when its PIN set is unchanged (the Source column names both years). The Assessed Value column holds the Assessor's market value for Cook, not the 25%-level assessed value. Sale dates lag recording ~3 months. Government buyers are not screened beyond the class filter.
+- **Indiana is Tier C.** The state sales-disclosure file files commercial/industrial price confidential (47 of 545 industrial SDFs priced statewide in 2026) and omits Marion County, so Marion and Hamilton carry NO PUBLIC SALE PRICE rows.
 - **No email.** Workers have no Outlook path. The monthly digest is a separate reader of these databases.
 
 ## Deploy (Claude Code / WSL2 surface)
@@ -46,7 +48,7 @@ Requires Node >= 22 and npm >= 10.9.2 (`package.json` engines).
 ```bash
 curl -fsSL https://ntn.dev | bash        # installs the ntn CLI
 npm install
-npm run check && npm test                 # typecheck (src/) + 38 offline tests
+npm run check && npm test                 # typecheck (src/) + 73 offline tests
 npm run simulate                          # full live cycle through the SDK handler; writes nothing to Notion
 ntn workers deploy                        # prompts for Notion workspace auth; creates both databases
 ntn workers sync trigger countySalesSync --preview
@@ -81,7 +83,7 @@ Re-baselining resets the first-seen dates, so the next cycle becomes a new basel
 | Script | Network | Purpose |
 |---|---|---|
 | `npm run check` | none | `tsc --noEmit` on `src/` (tests are not type-checked) |
-| `npm test` | none | 38 `node:test` tests: `test/rules.test.ts` (14), `test/transfer.test.ts` (24) |
+| `npm test` | none | 73 `node:test` tests: `test/rules.test.ts`, `test/transfer.test.ts`, `test/exempt.test.ts`, `test/cook.test.ts` |
 | `npm run carry` | none | First Seen carry across a regroup with an abandoned page (synthetic county) |
 | `npm run simulate`, `migrate`, `degraded`, `measure` | **live county endpoints** | Full cycle through the SDK handler, first post-deploy replay, degraded-pull behaviour, request/byte measurement. Read-only; they write nothing to Notion. Do not run in CI. |
 

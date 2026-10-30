@@ -171,7 +171,7 @@ export function rollUp(rows: ParcelSale[]): Transaction[] {
       // Assessed value is this parcel's only, so the price/assessed ratio test would be meaningless too.
       out.push(
         base(
-          { ...g[0], capSf: g[0].bldgSf, bldgSf: null, assessed: null, memberSfComplete: false, sfSource: "none" },
+          { ...g[0], capSf: g[0].capSf ?? g[0].bldgSf, bldgSf: null, assessed: null, memberSfComplete: false, sfSource: "none" },
           published,
           shortPub !== undefined, // placed by the short-bucket rule, not confirmed by a deed number
         ),
