@@ -7,7 +7,7 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "lint": "eslint src test",
-    "test": "tsx --test test/rules.test.ts test/transfer.test.ts test/exempt.test.ts",
+    "test": "tsx --test test/rules.test.ts test/transfer.test.ts test/exempt.test.ts test/cook.test.ts",
     "simulate": "tsx test/simulate.ts",
     "carry": "tsx test/carry.ts",
     "migrate": "tsx test/migrate.ts",
@@ -29,5 +29,5 @@
   "dependencies": {
     "@notionhq/workers": ">=0.0.0"
   },
-  "description": "ORA county-sales-monitor as a hosted Notion Worker sync (Tier A: Franklin OH, Baltimore Co MD, Polk IA)"
+  "description": "ORA county-sales-monitor as a hosted Notion Worker sync (Tier A: Franklin OH, Baltimore Co MD, Polk IA, Cook IL)"
 }

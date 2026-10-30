@@ -16,6 +16,7 @@ import { Worker } from "@notionhq/workers";
 import * as Builder from "@notionhq/workers/builder";
 import * as Schema from "@notionhq/workers/schema";
 import { baltimore } from "./counties/baltimore.js";
+import { cook } from "./counties/cook.js";
 import { franklin } from "./counties/franklin.js";
 import { polk } from "./counties/polk.js";
 import type { CountyAdapter, PullMeta } from "./counties/types.js";
@@ -34,7 +35,7 @@ import {
 const worker = new Worker();
 export default worker;
 
-export const COUNTIES: CountyAdapter[] = [franklin, baltimore, polk];
+export const COUNTIES: CountyAdapter[] = [franklin, baltimore, polk, cook];
 
 /** Tier C — structurally no public sale price. Printed every cycle (skill: never silently omit). */
 const TIER_C: { county: string; state: string; market: string; reason: string }[] = [

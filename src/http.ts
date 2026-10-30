@@ -44,6 +44,26 @@ export async function arcgisQuery(
   return out;
 }
 
+/** Socrata SODA query with $offset paging. Callers must pass a stable $order. Throws on an error body. */
+export async function socrataQuery<T = Record<string, unknown>>(
+  resourceUrl: string,
+  params: Record<string, string>,
+  wait: Waiter,
+  pageSize: number,
+): Promise<T[]> {
+  if (!params.$order) throw new Error(`socrataQuery needs a stable $order — ${resourceUrl}`);
+  const out: T[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const qs = new URLSearchParams({ ...params, $limit: String(pageSize), $offset: String(offset) });
+    const body = JSON.parse(await getText(`${resourceUrl}?${qs}`, wait)) as T[] | { error?: boolean; message?: string };
+    if (!Array.isArray(body)) throw new Error(`Socrata error: ${body.message ?? JSON.stringify(body)} — ${resourceUrl}`);
+    out.push(...body);
+    if (body.length < pageSize) break;
+    if (offset > 200_000) throw new Error(`Paging runaway on ${resourceUrl}`);
+  }
+  return out;
+}
+
 /** RFC 4180 CSV parser (quoted fields, embedded commas/newlines, "" escapes). */
 export function parseCsv(text: string): Record<string, string>[] {
   const rows: string[][] = [];
