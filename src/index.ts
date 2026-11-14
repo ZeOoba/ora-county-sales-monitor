@@ -69,7 +69,7 @@ const comps = worker.database("countySalesComps", {
       "Sale Date": Schema.date(),
       "Sale Price": Schema.number("dollar"),
       "Building SF": Schema.number("number_with_commas"),
-      "SF Source": Schema.select(opt(["in-layer", "CAMA extract", "CAMA extract (summed)", "none"])),
+      "SF Source": Schema.select(opt(["in-layer", "CAMA extract", "CAMA extract (summed)", "footprint", "none"])),
       "Price PSF": Schema.number("dollar"),
       Buyer: Schema.richText(),
       Seller: Schema.richText(),

@@ -41,7 +41,7 @@ export const ALL_FLAGS: Flag[] = [
   "SF-INCOMPLETE",
 ];
 
-export type SfSource = "in-layer" | "CAMA extract" | "CAMA extract (summed)" | "none";
+export type SfSource = "in-layer" | "CAMA extract" | "CAMA extract (summed)" | "footprint" | "none";
 
 /** One parcel-level sale record as normalized by a county adapter. */
 export interface ParcelSale {

@@ -109,3 +109,29 @@ export function num(v: unknown): number | null {
 export function str(v: unknown): string {
   return v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim();
 }
+
+/**
+ * One ArcGIS REST /query via POST (form body), single page, for requests whose geometry or id list is too long for a
+ * GET URL. Throws on any ArcGIS error body. Returns features with optional geometry.
+ */
+export async function arcgisQueryPost(
+  layerUrl: string,
+  params: Record<string, string>,
+  wait: Waiter,
+  timeoutMs = 60_000,
+): Promise<{ attributes: Record<string, unknown>; geometry?: { rings?: number[][][] } }[]> {
+  await wait();
+  const res = await fetch(`${layerUrl}/query`, {
+    method: "POST",
+    headers: { "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded", Accept: "*/*" },
+    body: new URLSearchParams({ f: "json", ...params }).toString(),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText} — ${layerUrl.slice(0, 160)}`);
+  const body = (await res.json()) as {
+    error?: { message?: string };
+    features?: { attributes: Record<string, unknown>; geometry?: { rings?: number[][][] } }[];
+  };
+  if (body.error) throw new Error(`ArcGIS error: ${body.error.message ?? JSON.stringify(body.error)} — ${layerUrl}`);
+  return body.features ?? [];
+}
