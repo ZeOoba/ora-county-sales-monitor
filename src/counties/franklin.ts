@@ -1,6 +1,6 @@
 import { arcgisQuery, num, str } from "../http.js";
 import type { ParcelSale } from "../rules.js";
-import { enrichFranklin } from "../transfer.js";
+import { enrichFranklin, staleTransferAlert } from "../transfer.js";
 import { loadFranklinTransfers } from "../transferFetch.js";
 import { dropGovernmentSales } from "./exempt.js";
 import type { CountyAdapter } from "./types.js";
@@ -74,6 +74,11 @@ export const franklin: CountyAdapter = {
           `on ${st.sellerInferred} rows, not a published grantor; the county publishes no grantor.`,
       );
       if (t.skippedFolders.length) notes.push(`Newer auditor folder(s) passed over: ${t.skippedFolders.join("; ")}.`);
+      const stale = staleTransferAlert(t.folderDate, t.skippedFolders, new Date().toISOString().slice(0, 10));
+      if (stale) {
+        warn = true;
+        notes.push(stale);
+      }
       const badShare = t.rowsScanned ? t.badLines / t.rowsScanned : 0;
       if (st.ambiguous) notes.push(`${st.ambiguous} sale(s) fit several same-day deeds; no deed data published for them.`);
       if (st.unmatchedUnexpected > Math.max(2, Math.ceil(st.total * 0.1)) || badShare > 0.005) {
