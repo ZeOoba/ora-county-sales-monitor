@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildHamiltonRows, cleanOwner, excelSerial, isoFromSerial } from "../src/counties/hamilton.js";
+import { buildHamiltonRows, cleanOwner, excelSerial, isoFromSerial, sumFootprints } from "../src/counties/hamilton.js";
 import { classify, rollUp, transactionKey } from "../src/rules.js";
 
 const rec = (o: Record<string, unknown>): Record<string, unknown> => ({
@@ -84,4 +84,42 @@ test("co-owner @n markers are stripped from buyer and seller", () => {
   const [r] = buildHamiltonRows([rec({ OWNNM1: "POWERS MICHAEL J@3", PREVOWN1: "SMITH JOHN@1 & JANE" })]).rows;
   assert.equal(r!.buyer, "POWERS MICHAEL J");
   assert.equal(r!.seller, "SMITH JOHN & JANE");
+});
+
+const bld = (SQFT: unknown, STATUS = " ") => ({ attributes: { SQFT, STATUS } });
+
+test("sumFootprints sums contained polygons and fails closed on missing SQFT", () => {
+  assert.equal(sumFootprints([bld(7106.667)]), 7107);
+  assert.equal(sumFootprints([bld(6000), bld(1218.55)]), 7219);
+  assert.equal(sumFootprints([]), null);
+  assert.equal(sumFootprints([bld(6000), bld(null)]), null);
+  assert.equal(sumFootprints([bld(6000), bld(0)]), null);
+  assert.equal(sumFootprints([bld(6000), bld(5000, "DEMOLISHED")]), 6000);
+  assert.equal(sumFootprints([bld(5000, "REMOVED")]), null);
+});
+
+test("footprint SF feeds $/SF with sfSource footprint; unjoined parcels stay SF-UNPUBLISHED", () => {
+  const sf = new Map<string, number | null>([["019200680024", 20000]]);
+  const [t] = rollUp(buildHamiltonRows([rec({})], "2026-11-14", sf).rows).map(classify);
+  assert.equal(t.sfSource, "footprint");
+  assert.equal(t.bldgSf, 20000);
+  assert.equal(t.pricePsf, 40);
+  assert.ok(!t.flags.includes("SF-UNPUBLISHED"));
+  const [u] = rollUp(buildHamiltonRows([rec({})], "2026-11-14", new Map()).rows).map(classify);
+  assert.equal(u.sfSource, "none");
+  assert.equal(u.pricePsf, null);
+  assert.ok(u.flags.includes("SF-UNPUBLISHED"));
+});
+
+test("multi-parcel deed sums footprints only when every member parcel joined", () => {
+  const mk = (id: string) => rec({ PARCELID: id, NUMPCL: 2, SALAMT: 1_000_000 });
+  const both = new Map<string, number | null>([["A1", 10000], ["A2", 15000]]);
+  const [ok] = rollUp(buildHamiltonRows([mk("A1"), mk("A2")], "2026-11-14", both).rows).map(classify);
+  assert.equal(ok.bldgSf, 25000);
+  assert.equal(ok.pricePsf, 40);
+  const half = new Map<string, number | null>([["A1", 10000], ["A2", null]]);
+  const [bad] = rollUp(buildHamiltonRows([mk("A1"), mk("A2")], "2026-11-14", half).rows).map(classify);
+  assert.equal(bad.bldgSf, null);
+  assert.equal(bad.pricePsf, null);
+  assert.ok(bad.flags.includes("SF-INCOMPLETE"));
 });
