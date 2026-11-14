@@ -5,6 +5,7 @@ import {
   enrichFranklin,
   isTransferEntry,
   newestTaxAccountingFolder,
+  taxAccountingFolders,
   parcel10,
   parseZipDirectory,
   priorOwner,
@@ -101,6 +102,13 @@ test("transfer entry names and newest folder discovery", () => {
   assert.equal(f?.date, "2026-09-15");
   assert.equal(f?.url, "https://apps.franklincountyauditor.com/Outside_User_Files/2026/2026-09-15%20Tax%20Accounting/");
   assert.equal(newestTaxAccountingFolder("<A HREF='x'>", 2026), null);
+});
+
+test("taxAccountingFolders lists every folder newest first (off-cycle drops included, duplicates collapsed)", () => {
+  const html =
+    '<A HREF="/Outside_User_Files/2026/2026-10-15%20Tax%20Accounting/">a</A><A HREF="/Outside_User_Files/2026/2026-11-06%20Tax%20Accounting/">b</A><A HREF="/Outside_User_Files/2026/2026-09-15%20Tax%20Accounting/">c</A><A HREF="/Outside_User_Files/2026/2026-11-06%20Tax%20Accounting/">dup</A>';
+  assert.deepEqual(taxAccountingFolders(html).map((f) => f.date), ["2026-11-06", "2026-10-15", "2026-09-15"]);
+  assert.deepEqual(taxAccountingFolders("<A HREF='x'>"), []);
 });
 
 const tr = (o: Partial<TransferRow>): TransferRow => ({
