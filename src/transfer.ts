@@ -280,3 +280,22 @@ export function enrichFranklin(rows: ParcelSale[], idx: TransferIndex, folderDat
   }
   return st;
 }
+
+/** Transfer drop older than this many days, with newer auditor folders passed over, is a stale-feed alert. */
+export const TRANSFER_STALE_DAYS = 45;
+
+/**
+ * Alert text when newer auditor Tax Accounting folders were passed over (no Transfer*.txt) AND the drop in use is
+ * stale. An off-cycle folder that lacks Transfer files is routine while the last real drop is recent, so it is only
+ * noted; it becomes a WARN once the drop in use is older than TRANSFER_STALE_DAYS, i.e. when the missing file has
+ * started to cost freshness. Pure: today is passed in.
+ */
+export function staleTransferAlert(folderDate: string, skippedFolders: string[], today: string): string | null {
+  if (!skippedFolders.length) return null;
+  const age = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${folderDate}T00:00:00Z`)) / 86_400_000);
+  if (!(age > TRANSFER_STALE_DAYS)) return null;
+  return (
+    `WARN: newest Transfer drop is ${age} days old (${folderDate}); newer auditor folder(s) without Transfer files: ` +
+    `${skippedFolders.join("; ")}.`
+  );
+}

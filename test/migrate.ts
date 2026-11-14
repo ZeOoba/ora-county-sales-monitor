@@ -1,6 +1,9 @@
 /**
  * First post-deploy cycle replay through the REAL sync handler (live county data, nothing written to Notion).
- * Prior state = the 173 Franklin keys the previously deployed grouping produced, all first seen 2026-10-02.
+ * Prior state = the Franklin keys the previously deployed (deed-number-less) grouping produces for TODAY's live feed,
+ * all first seen 2026-10-02. Expectations are DERIVED from the live feed (old keys minus new keys), never hard-coded,
+ * so the replay stays valid as county data moves. If the live window holds no regrouped deed the replay says so and
+ * only the generic assertions run.
  * Asserts: deletes ride with their replacement upsert (or go out immediately when there is none), deleted keys
  * leave the persisted state, no key is both upserted and deleted, regrouped rows keep the carried First Seen
  * and are not flagged LATE-POSTED, and rows that merely left the feed are untouched.
@@ -9,18 +12,34 @@
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 import { franklin } from "../src/counties/franklin.js";
-import { rollUp, classify, transactionKey, type ParcelSale } from "../src/rules.js";
+import { rollUp, classify, transactionKey, isoDaysAgo, LOOKBACK_DAYS, type ParcelSale } from "../src/rules.js";
 
 type Change = { type: string; key: string; properties?: Record<string, unknown[]> };
 type Result = { changes: Change[]; hasMore: boolean; nextUserContext?: { seen: Record<string, string> } };
 
 // Previous deployed behaviour = grouping without deed numbers.
-const { rows } = await franklin.pull("2025-10-02", async () => {});
+// Same trailing window the worker pulls, so the derived expectations match what the handler can retire.
+const { rows } = await franklin.pull(isoDaysAgo(new Date().toISOString().slice(0, 10), LOOKBACK_DAYS), async () => {});
 const stripped: ParcelSale[] = rows.map((r) => ({ ...r, conveyNumber: undefined, publishedParcelCount: undefined }));
 const oldKeys = rollUp(stripped)
   .map(classify)
   .filter((t) => t !== null)
   .map((t) => transactionKey("Franklin", t!));
+const newKeys = new Set(
+  rollUp(rows)
+    .map(classify)
+    .filter((t) => t !== null)
+    .map((t) => transactionKey("Franklin", t!)),
+);
+// Keys the old grouping produced that today's grouping retires, each paired with its replacement (same lead
+// parcel, "+N" suffix, same date and price).
+const expectedDeletes = new Set(oldKeys.filter((k) => !newKeys.has(k)));
+const replacementOf = (old: string): string | undefined => {
+  const [county, parcel, date, price] = old.split("|");
+  return [...newKeys].find((k) => k.startsWith(`${county}|${parcel}+`) && k.endsWith(`|${date}|${price}`));
+};
+const pair = [...expectedDeletes].map((d) => ({ old: d, repl: replacementOf(d) })).find((p) => p.repl);
+console.log(`live regroup: ${expectedDeletes.size} retired key(s)${pair ? `, anchor ${pair.repl}` : ", no anchor pair"}`);
 const orphan = "Franklin|999-999999|2026-03-03|777000"; // a sale that left the feed long ago: history
 const seen: Record<string, string> = Object.fromEntries([...oldKeys, orphan].map((k) => [k, "2026-10-02"]));
 let state: unknown = { v: 1, baselineDate: "2026-10-02", seen };
@@ -40,24 +59,26 @@ const franklinChanges = all.filter((c) => c.key.startsWith("Franklin|"));
 const deletes = franklinChanges.filter((c) => c.type === "delete").map((c) => c.key);
 const upserts = new Map(franklinChanges.filter((c) => c.type !== "delete").map((c) => [c.key, c]));
 console.log("deletes:", deletes);
-assert.equal(deletes.length, 5, "expected the 5 superseded keys");
+assert.deepEqual([...deletes].sort(), [...expectedDeletes].sort(), "deletes must be exactly the keys the regroup retires");
 assert.ok(!deletes.some((k) => upserts.has(k)), "a key was both deleted and upserted");
 assert.ok(!deletes.includes(orphan), "history row must never be deleted");
 
 // ordering: the delete for a regrouped pair sits in the same execute as its replacement upsert
 const exOf = (pred: (c: Change) => boolean) => executes.findIndex((ex) => ex.some(pred));
-const anchor = "Franklin|010-098495+1|2026-02-24|95000";
-assert.ok(upserts.has(anchor), "regrouped deed row must be upserted");
-assert.equal(
-  exOf((c) => c.type === "delete" && c.key === "Franklin|010-098495|2026-02-24|95000"),
-  exOf((c) => c.key === anchor && c.type !== "delete"),
-  "delete must ride with its replacement upsert",
-);
+const anchor = pair?.repl;
+if (anchor && pair) {
+  assert.ok(upserts.has(anchor), "regrouped deed row must be upserted");
+  assert.equal(
+    exOf((c) => c.type === "delete" && c.key === pair.old),
+    exOf((c) => c.key === anchor && c.type !== "delete"),
+    "delete must ride with its replacement upsert",
+  );
 
-// carried First Seen: no regrouped or surviving row may show a late-posted lag
-const fs = /\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(upserts.get(anchor)!.properties!["First Seen"]))?.[0];
-assert.equal(fs, "2026-10-02", "regrouped row must inherit First Seen");
-assert.ok(!txt(upserts.get(anchor)!.properties!.Flags).includes("LATE-POSTED"), "false LATE-POSTED on regroup");
+  // carried First Seen: no regrouped or surviving row may show a late-posted lag
+  const fs = /\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(upserts.get(anchor)!.properties!["First Seen"]))?.[0];
+  assert.equal(fs, "2026-10-02", "regrouped row must inherit First Seen");
+  assert.ok(!txt(upserts.get(anchor)!.properties!.Flags).includes("LATE-POSTED"), "false LATE-POSTED on regroup");
+}
 
 // persisted state: deleted keys are gone, orphan history and all emitted keys are tracked
 const finalSeen = (last!.nextUserContext as { seen: Record<string, string> }).seen;
@@ -95,10 +116,12 @@ for (let i = 0; i < 50; i++) {
 }
 const delB = new Set(changesB.filter((c) => c.type === "delete").map((c) => c.key));
 const upB = changesB.filter((c) => c.type !== "delete" && c.key.startsWith("Franklin|"));
-const anchorB = upB.filter((c) => c.key === anchor).at(-1)!;
-console.log(`scenario B: deletes ${delB.size}, anchor First Seen ${/\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(anchorB.properties!["First Seen"]))?.[0]}, carry left ${JSON.stringify(stB.carry ?? {})}`);
-assert.equal(delB.size, 5, "all 5 stale rows must be retired across the two cycles");
-assert.equal(/\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(anchorB.properties!["First Seen"]))?.[0], "2026-09-20", "carry must survive an abandoned county");
+const anchorB = anchor ? upB.filter((c) => c.key === anchor).at(-1) : undefined;
+console.log(`scenario B: deletes ${delB.size}, anchor First Seen ${anchorB ? /\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(anchorB.properties!["First Seen"]))?.[0] : "n/a"}, carry left ${JSON.stringify(stB.carry ?? {})}`);
+assert.deepEqual([...delB].sort(), [...expectedDeletes].sort(), "all stale rows must be retired across the two cycles");
+if (anchorB) {
+  assert.equal(/\d{4}-\d{2}-\d{2}/.exec(JSON.stringify(anchorB.properties!["First Seen"]))?.[0], "2026-09-20", "carry must survive an abandoned county");
+}
 assert.ok(!upB.some((c) => txt(c.properties!.Flags).includes("LATE-POSTED")), "no false LATE-POSTED after an abandoned county");
 assert.deepEqual(Object.keys(stB.carry ?? {}), [], "carry is consumed once every row is written");
 console.log("SCENARIO B ASSERTIONS PASSED");

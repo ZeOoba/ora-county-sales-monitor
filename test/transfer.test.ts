@@ -5,7 +5,7 @@ import {
   enrichFranklin,
   isTransferEntry,
   newestTaxAccountingFolder,
-  taxAccountingFolders,
+  taxAccountingFolders, staleTransferAlert,
   parcel10,
   parseZipDirectory,
   priorOwner,
@@ -342,4 +342,12 @@ test("zero-price deed rows stay individual rows (re-titlings), deed number or no
   ]);
   assert.equal(out.length, 2);
   assert.ok(out.every((t) => t.parcelCount === 1));
+});
+
+test("staleTransferAlert: routine off-cycle folder is only noted, a stale drop with skipped folders warns", () => {
+  assert.equal(staleTransferAlert("2026-10-15", [], "2026-12-30"), null);
+  assert.equal(staleTransferAlert("2026-10-15", ["2026-11-06 (no Transfer*.txt in Tab-Delimited.zip)"], "2026-11-14"), null);
+  const w = staleTransferAlert("2026-10-15", ["2026-11-06 (no Transfer*.txt)"], "2026-12-05");
+  assert.ok(w && w.startsWith("WARN:") && w.includes("51 days old"));
+  assert.equal(staleTransferAlert("2026-10-15", ["x"], "2026-11-29"), null); // exactly 45 days: not yet
 });
