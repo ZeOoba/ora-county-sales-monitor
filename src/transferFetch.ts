@@ -10,19 +10,23 @@ import {
   AUDITOR_ROOT,
   TransferScanner,
   isTransferEntry,
-  newestTaxAccountingFolder,
+  taxAccountingFolders,
   parseZipDirectory,
   type TransferIndex,
 } from "./transfer.js";
 
 const TAIL_BYTES = 65_536;
 const REQUEST_TIMEOUT_MS = 120_000;
+/** Newest folders examined before giving up (a partial drop is the exception, never several in a row). */
+const MAX_FOLDERS = 4;
 
 export interface TransferLoad {
   index: TransferIndex;
   folderDate: string;
   folderUrl: string;
   entries: string[];
+  /** Newer folders passed over because their Tab-Delimited.zip carries no Transfer*.txt (date + reason). */
+  skippedFolders: string[];
   rowsScanned: number;
   badLines: number;
   maxIso: string;
@@ -51,23 +55,43 @@ export async function loadFranklinTransfers(
 ): Promise<TransferLoad> {
   const t0 = Date.now();
   const year = now.getUTCFullYear();
-  let folder: { date: string; url: string } | null = null;
+  // The auditor sometimes posts a partial off-cycle folder (2026-11-06: Excel.zip, Tab-Delimited.zip holding only
+  // TaxDetail.txt, TaxDetail.xlsx). Walk folders newest-first and use the first whose zip really holds Transfer*.txt.
+  const folders: { date: string; url: string }[] = [];
   for (const y of [year, year - 1]) {
-    const listing = await getText(`${AUDITOR_ROOT}/${y}/`, wait);
-    folder = newestTaxAccountingFolder(listing, y);
-    if (folder) break;
+    folders.push(...taxAccountingFolders(await getText(`${AUDITOR_ROOT}/${y}/`, wait)));
+    if (folders.length >= MAX_FOLDERS) break;
   }
-  if (!folder) throw new Error("no Tax Accounting folder found in the auditor's current or prior year listing");
-  const zipUrl = `${folder.url}Tab-Delimited.zip`;
-
-  const tailRes = await range(zipUrl, `-${TAIL_BYTES}`, wait);
-  const total = Number(/\/(\d+)$/.exec(tailRes.headers.get("content-range") ?? "")?.[1]);
-  if (!Number.isFinite(total)) throw new Error("zip: no total size in Content-Range");
-  const tail = new Uint8Array(await tailRes.arrayBuffer());
-  let bytes = tail.length;
-  const dir = parseZipDirectory(tail, total);
-  const entries = [...dir.values()].filter((e) => isTransferEntry(e.name));
-  if (!entries.length) throw new Error("zip contains no Transfer*.txt entries");
+  if (!folders.length) throw new Error("no Tax Accounting folder found in the auditor's current or prior year listing");
+  const skippedFolders: string[] = [];
+  let folder: { date: string; url: string } | null = null;
+  let zipUrl = "";
+  let entries: ReturnType<typeof parseZipDirectory> extends Map<string, infer E> ? E[] : never = [];
+  let bytes = 0;
+  for (const f of folders.slice(0, MAX_FOLDERS)) {
+    const url = `${f.url}Tab-Delimited.zip`;
+    let found: typeof entries;
+    try {
+      const tailRes = await range(url, `-${TAIL_BYTES}`, wait);
+      const total = Number(/\/(\d+)$/.exec(tailRes.headers.get("content-range") ?? "")?.[1]);
+      if (!Number.isFinite(total)) throw new Error("zip: no total size in Content-Range");
+      const tail = new Uint8Array(await tailRes.arrayBuffer());
+      bytes += tail.length;
+      found = [...parseZipDirectory(tail, total).values()].filter((e) => isTransferEntry(e.name));
+    } catch (err) {
+      skippedFolders.push(`${f.date} (${err instanceof Error ? err.message : String(err)})`);
+      continue;
+    }
+    if (!found.length) {
+      skippedFolders.push(`${f.date} (no Transfer*.txt in Tab-Delimited.zip)`);
+      continue;
+    }
+    folder = f;
+    zipUrl = url;
+    entries = found;
+    break;
+  }
+  if (!folder) throw new Error(`zip contains no Transfer*.txt entries in the newest ${MAX_FOLDERS} folders: ${skippedFolders.join("; ")}`);
 
   const scanner = new TransferScanner(wanted);
   for (const e of entries) {
@@ -97,6 +121,7 @@ export async function loadFranklinTransfers(
     folderDate: folder.date,
     folderUrl: folder.url,
     entries: entries.map((e) => e.name),
+    skippedFolders,
     rowsScanned: scanner.rows,
     badLines: scanner.badLines,
     maxIso: scanner.maxIso,

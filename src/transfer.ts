@@ -84,14 +84,19 @@ export function parseZipDirectory(tail: Uint8Array, totalSize: number): Map<stri
 
 export const isTransferEntry = (name: string) => /^Transfer[^/\\]*\.txt$/i.test(name);
 
+/** Every "YYYY-MM-DD Tax Accounting" folder in a year's directory listing, newest first. */
+export function taxAccountingFolders(listingHtml: string): { date: string; url: string }[] {
+  const re = /HREF="([^"]*\/(\d{4}-\d{2}-\d{2})%20Tax%20Accounting\/)"/gi;
+  const seen = new Map<string, string>();
+  for (const m of listingHtml.matchAll(re)) seen.set(m[2], m[1]);
+  return [...seen.entries()]
+    .sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0))
+    .map(([date, path]) => ({ date, url: `https://apps.franklincountyauditor.com${path}` }));
+}
+
 /** Newest "YYYY-MM-DD Tax Accounting" folder in a year's directory listing, or null. */
 export function newestTaxAccountingFolder(listingHtml: string, _year: number): { date: string; url: string } | null {
-  const re = /HREF="([^"]*\/(\d{4}-\d{2}-\d{2})%20Tax%20Accounting\/)"/gi;
-  let best: { date: string; path: string } | null = null;
-  for (const m of listingHtml.matchAll(re)) {
-    if (!best || m[2] > best.date) best = { date: m[2], path: m[1] };
-  }
-  return best ? { date: best.date, url: `https://apps.franklincountyauditor.com${best.path}` } : null;
+  return taxAccountingFolders(listingHtml)[0] ?? null;
 }
 
 const unquote = (s: string) => {

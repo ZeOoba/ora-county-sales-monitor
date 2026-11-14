@@ -73,6 +73,7 @@ export const franklin: CountyAdapter = {
           `(${st.unmatchedLag} dated on/after the drop, expected bulk-file lag). Seller is the INFERRED prior owner ` +
           `on ${st.sellerInferred} rows, not a published grantor; the county publishes no grantor.`,
       );
+      if (t.skippedFolders.length) notes.push(`Newer auditor folder(s) passed over: ${t.skippedFolders.join("; ")}.`);
       const badShare = t.rowsScanned ? t.badLines / t.rowsScanned : 0;
       if (st.ambiguous) notes.push(`${st.ambiguous} sale(s) fit several same-day deeds; no deed data published for them.`);
       if (st.unmatchedUnexpected > Math.max(2, Math.ceil(st.total * 0.1)) || badShare > 0.005) {
