@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildHamiltonRows, cleanOwner, excelSerial, isoFromSerial, sumFootprints } from "../src/counties/hamilton.js";
+import { buildHamiltonRows, cleanOwner, excelSerial, isoFromSerial, parcelFootprintSf, pointInRings, relate, sumFootprints } from "../src/counties/hamilton.js";
 import { classify, rollUp, transactionKey } from "../src/rules.js";
 
 const rec = (o: Record<string, unknown>): Record<string, unknown> => ({
@@ -122,4 +122,34 @@ test("multi-parcel deed sums footprints only when every member parcel joined", (
   assert.equal(bad.bldgSf, null);
   assert.equal(bad.pricePsf, null);
   assert.ok(bad.flags.includes("SF-INCOMPLETE"));
+});
+
+const sq = (x: number, y: number, w: number, h = w): number[][][] => [
+  [[x, y], [x, y + h], [x + w, y + h], [x + w, y], [x, y]],
+];
+const poly = (rings: number[][][], SQFT: unknown, STATUS = " ") => ({ attributes: { SQFT, STATUS }, geometry: { rings } });
+
+test("pointInRings honors holes by parity", () => {
+  const donut = [...sq(0, 0, 10), ...sq(4, 4, 2)];
+  assert.equal(pointInRings([1, 1], donut), true);
+  assert.equal(pointInRings([5, 5], donut), false);
+  assert.equal(pointInRings([20, 20], donut), false);
+});
+
+test("relate: inside, straddles (partial and crossing), encloses, outside", () => {
+  const parcel = sq(0, 0, 100);
+  assert.equal(relate(parcel, sq(10, 10, 20)), "inside");
+  assert.equal(relate(parcel, sq(90, 10, 20)), "straddles");
+  assert.equal(relate(parcel, sq(-10, 40, 120, 10)), "straddles"); // crosses two edges, no vertex inside
+  assert.equal(relate(parcel, sq(-50, -50, 300)), "straddles"); // swallows the parcel
+  assert.equal(relate(parcel, sq(200, 200, 10)), "outside");
+});
+
+test("parcelFootprintSf fails closed on a straddling neighbour and sums contained buildings", () => {
+  const parcel = sq(0, 0, 100);
+  assert.equal(parcelFootprintSf(parcel, [poly(sq(10, 10, 20), 400), poly(sq(50, 50, 10), 100)]), 500);
+  assert.equal(parcelFootprintSf(parcel, [poly(sq(10, 10, 20), 400), poly(sq(90, 10, 20), 400)]), null);
+  assert.equal(parcelFootprintSf(parcel, [poly(sq(300, 300, 20), 400)]), null); // nothing inside
+  assert.equal(parcelFootprintSf(parcel, [poly(sq(10, 10, 20), null)]), null);
+  assert.equal(parcelFootprintSf(parcel, [poly(sq(10, 10, 20), 400), poly(sq(60, 60, 10), 90, "DEMOLISHED")]), 400);
 });
