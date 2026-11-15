@@ -47,13 +47,86 @@ export function isoFromSerial(serial: unknown): string | null {
 const BUILDINGS =
   "https://cagisonline.hamilton-co.org/arcgis/rest/services/COUNTYWIDE/PlanimetricLayers/MapServer/6";
 const STATE_PLANE_OH_SOUTH_FT = "3735";
-const PARCEL_BATCH = 40;
+/** Parcels per geometry fetch. The Worker execute has a hard wall-clock limit (a join of ~215 paced requests hit a
+ *  504), so a pull makes about one request per parcel plus a few geometry fetches. */
+const PARCEL_BATCH = 25;
+const BUILDING_CAP = 2000;
+const IN_FLIGHT = 4;
+
+type Ring = number[][];
+type Pt = [number, number];
+
+/** Even-odd point-in-polygon over every ring (holes handled by parity). */
+export function pointInRings(pt: Pt, rings: Ring[]): boolean {
+  let inside = false;
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i];
+      const [xj, yj] = ring[j];
+      if (yi > pt[1] !== yj > pt[1] && pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function segmentsCross(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
+  const o = (p: Pt, q: Pt, r: Pt) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  return o(a, b, c) * o(a, b, d) < 0 && o(c, d, a) * o(c, d, b) < 0;
+}
 
 /**
- * Footprint SF of one parcel from the building polygons it wholly contains (the caller rejects parcels that
- * any polygon merely touches). Null when unknowable: no polygon, or
- * any polygon without a usable SQFT (an incomplete sum would understate SF and overstate $/SF). Polygons marked
- * demolished/removed are ignored.
+ * How a building polygon relates to a parcel: "inside" (every vertex inside the parcel and no edge crossing),
+ * "straddles" (partly inside, or an edge crosses, or it swallows the parcel), or "outside". Vertex and edge tests
+ * are done locally so one spatial query can serve a whole batch of parcels.
+ */
+export function relate(parcel: Ring[], building: Ring[]): "inside" | "straddles" | "outside" {
+  const bv = building.flat() as Pt[];
+  if (bv.length === 0) return "outside";
+  const inCount = bv.filter((v) => pointInRings(v, parcel)).length;
+  let crossing = false;
+  outer: for (const pr of parcel) {
+    for (let i = 0; i < pr.length - 1; i++) {
+      for (const br of building) {
+        for (let k = 0; k < br.length - 1; k++) {
+          if (segmentsCross(pr[i] as Pt, pr[i + 1] as Pt, br[k] as Pt, br[k + 1] as Pt)) {
+            crossing = true;
+            break outer;
+          }
+        }
+      }
+    }
+  }
+  if (inCount === bv.length && !crossing) return "inside";
+  if (inCount > 0 || crossing) return "straddles";
+  // No building vertex inside and no edge crossing: either disjoint or the building encloses the parcel.
+  const pv = parcel.flat() as Pt[];
+  return pv.length > 0 && pointInRings(pv[0], building) ? "straddles" : "outside";
+}
+
+/**
+ * Footprint SF of one parcel from candidate building polygons. Null (fail closed) when no polygon lies inside, any
+ * polygon straddles a lot line, or any contained polygon lacks a usable SQFT. Polygons marked demolished/removed
+ * are ignored.
+ */
+export function parcelFootprintSf(
+  parcel: Ring[],
+  buildings: { attributes: Record<string, unknown>; geometry?: { rings?: Ring[] } }[],
+): number | null {
+  const inside: { attributes: Record<string, unknown> }[] = [];
+  for (const b of buildings) {
+    const status = str(b.attributes.STATUS).toUpperCase();
+    if (/DEMO|REMOV|DELET/.test(status)) continue;
+    if (!b.geometry?.rings) return null;
+    const rel = relate(parcel, b.geometry.rings);
+    if (rel === "straddles") return null;
+    if (rel === "inside") inside.push(b);
+  }
+  return sumFootprints(inside);
+}
+
+/**
+ * Sum of SQFT over contained polygons. Null when none, or any lacks a usable SQFT (an incomplete sum would
+ * understate SF and overstate $/SF). Demolished/removed polygons are ignored.
  */
 export function sumFootprints(features: { attributes: Record<string, unknown> }[]): number | null {
   let total = 0;
@@ -69,18 +142,33 @@ export function sumFootprints(features: { attributes: Record<string, unknown> }[
   return n === 0 ? null : Math.round(total);
 }
 
-/** PARCELID -> footprint SF (null = unknown) for the given parcels. Per-parcel failures are counted, not thrown. */
+/** Wall-clock budget for the whole footprint join; a Worker execute dies with a 504 near a minute. */
+const JOIN_BUDGET_MS = 28_000;
+
+/**
+ * PARCELID -> footprint SF (null = unknown). Cost model, because the Worker pacer allows ~4 req/s and an execute
+ * dies near 60 s: (1) parcel geometry in batches of 25; (2) one ID-only intersects query per parcel (cheap, no
+ * geometry); (3) building geometry fetched ONCE for the unique candidate IDs, in batches; (4) containment decided
+ * locally. About 75 requests for a 12-month Hamilton window. Parcels not reached inside the budget, or hit by a
+ * failed request, stay unknown and are counted in `failed` (coverage WARN), never guessed.
+ */
 export async function footprintSf(
   parcelIds: string[],
   wait: Waiter,
-): Promise<{ sf: Map<string, number | null>; failed: number }> {
+  now: () => number = Date.now,
+): Promise<{ sf: Map<string, number | null>; failed: number; firstError: string | null }> {
   const sf = new Map<string, number | null>();
+  let firstError: string | null = null;
+  const note = (e: unknown) => {
+    firstError ??= e instanceof Error ? e.message : String(e);
+  };
+  const deadline = now() + JOIN_BUDGET_MS;
+  const parcels = new Map<string, Ring[]>();
   let failed = 0;
   for (let i = 0; i < parcelIds.length; i += PARCEL_BATCH) {
     const batch = parcelIds.slice(i, i + PARCEL_BATCH);
-    let geoms: Awaited<ReturnType<typeof arcgisQueryPost>>;
     try {
-      geoms = await arcgisQueryPost(
+      const geoms = await arcgisQueryPost(
         LAYER,
         {
           where: `PARCELID IN (${batch.map((b) => `'${b.replace(/'/g, "")}'`).join(",")})`,
@@ -89,39 +177,83 @@ export async function footprintSf(
         },
         wait,
       );
-    } catch {
+      for (const g of geoms) {
+        const id = str(g.attributes.PARCELID);
+        if (g.geometry?.rings) parcels.set(id, g.geometry.rings);
+        else sf.set(id, null);
+      }
+    } catch (e) {
+      note(e);
       failed += batch.length;
-      continue;
-    }
-    for (const g of geoms) {
-      const id = str(g.attributes.PARCELID);
-      if (!g.geometry?.rings) {
-        sf.set(id, null);
-        continue;
-      }
-      try {
-        const shape = {
-          geometry: JSON.stringify({ rings: g.geometry.rings, spatialReference: { wkid: Number(STATE_PLANE_OH_SOUTH_FT) } }),
-          geometryType: "esriGeometryPolygon",
-          inSR: STATE_PLANE_OH_SOUTH_FT,
-          where: "1=1",
-          returnGeometry: "false",
-        };
-        const bs = await arcgisQueryPost(BUILDINGS, { ...shape, spatialRel: "esriSpatialRelContains", outFields: "SQFT,STATUS" }, wait);
-        const touching = await arcgisQueryPost(BUILDINGS, { ...shape, spatialRel: "esriSpatialRelIntersects", outFields: "OBJECTID" }, wait);
-        // Fail closed: a polygon that intersects the parcel without lying wholly inside it is a building that
-        // straddles a lot line, and summing only the contained outbuildings would understate SF badly.
-        if (touching.length > bs.length) {
-          sf.set(id, null);
-          continue;
-        }
-        sf.set(id, sumFootprints(bs));
-      } catch {
-        failed++;
-      }
     }
   }
-  return { sf, failed };
+  const candidates = new Map<string, number[]>();
+  const entries = [...parcels];
+  // The pacer starts at most ~4 requests/s but does not serialize their latency (~0.5-1 s each), so run a small
+  // fixed number in flight: the join then costs ~pacing time instead of requests x latency.
+  const lookup = async ([id, rings]: [string, Ring[]]): Promise<void> => {
+    if (now() > deadline) {
+      failed++;
+      return;
+    }
+    try {
+      const hits = await arcgisQueryPost(
+        BUILDINGS,
+        {
+          geometry: JSON.stringify({ rings, spatialReference: { wkid: Number(STATE_PLANE_OH_SOUTH_FT) } }),
+          geometryType: "esriGeometryPolygon",
+          inSR: STATE_PLANE_OH_SOUTH_FT,
+          spatialRel: "esriSpatialRelIntersects",
+          where: "1=1",
+          outFields: "OBJECTID",
+          returnGeometry: "false",
+        },
+        wait,
+        12_000,
+      );
+      if (hits.length >= BUILDING_CAP) throw new Error("building query hit the record cap");
+      candidates.set(
+        id,
+        hits.map((h) => Number(h.attributes.OBJECTID)).filter((n) => Number.isFinite(n)),
+      );
+    } catch (e) {
+      note(e);
+      failed++;
+    }
+  };
+  for (let i = 0; i < entries.length; i += IN_FLIGHT) await Promise.all(entries.slice(i, i + IN_FLIGHT).map(lookup));
+  const oids = [...new Set([...candidates.values()].flat())];
+  const byOid = new Map<number, { attributes: Record<string, unknown>; geometry?: { rings?: Ring[] } }>();
+  const badOid = new Set<number>();
+  for (let i = 0; i < oids.length; i += 150) {
+    const batch = oids.slice(i, i + 150);
+    try {
+      if (now() > deadline + 8_000) throw new Error("time budget");
+      const page = await arcgisQueryPost(
+        BUILDINGS,
+        {
+          where: `OBJECTID IN (${batch.join(",")})`,
+          outFields: "OBJECTID,SQFT,STATUS",
+          outSR: STATE_PLANE_OH_SOUTH_FT,
+          returnGeometry: "true",
+        },
+        wait,
+        15_000,
+      );
+      for (const f of page) byOid.set(Number(f.attributes.OBJECTID), f);
+    } catch (e) {
+      note(e);
+      for (const o of batch) badOid.add(o);
+    }
+  }
+  for (const [id, ids] of candidates) {
+    if (ids.some((o) => badOid.has(o) || !byOid.has(o))) {
+      failed++;
+      continue;
+    }
+    sf.set(id, parcelFootprintSf(parcels.get(id) ?? [], ids.map((o) => byOid.get(o)!)));
+  }
+  return { sf, failed, firstError };
 }
 
 const FIELDS =
@@ -197,11 +329,11 @@ export const hamilton: CountyAdapter = {
       2000,
     );
     const today = new Date().toISOString().slice(0, 10);
-    // Footprint join only for priced, readable-date rows: nominal and $0 transfers never get a $/SF.
+    // Footprint join only for priced, improved, readable-date rows: nominal/$0 transfers and bare land never get a $/SF.
     const pricedIds = [
       ...new Set(
         attrs
-          .filter((a) => (num(a.SALAMT) ?? 0) >= NOMINAL_PRICE)
+          .filter((a) => (num(a.SALAMT) ?? 0) >= NOMINAL_PRICE && (num(a.MKTIMP) ?? 0) > 0)
           .filter((a) => {
             const d = isoFromSerial(a.SALDAT);
             return d !== null && d <= today;
@@ -210,18 +342,18 @@ export const hamilton: CountyAdapter = {
           .filter(Boolean),
       ),
     ];
-    const { sf, failed } = await footprintSf(pricedIds, wait);
+    const { sf, failed, firstError } = await footprintSf(pricedIds, wait);
     const { rows, maxSale } = buildHamiltonRows(attrs, today, sf);
     const withSf = rows.filter((r) => r.bldgSf !== null).length;
     const notes: string[] = [
-      `Building SF is FOOTPRINT from the CAGIS building polygons wholly inside the parcel (not gross area: multi-story space is not counted, so $/SF is an upper bound there). ${withSf} of ${pricedIds.length} priced parcels joined; the rest stay SF-UNPUBLISHED. ` +
+      `Building SF is FOOTPRINT from the CAGIS building polygons wholly inside the parcel (not gross area: multi-story space is not counted, so $/SF is an upper bound there). ${withSf} of ${pricedIds.length} priced improved parcels joined; the rest stay SF-UNPUBLISHED. ` +
         "Seller is the PREVIOUS owner on the parcel (inferred), not a published grantor. " +
         "Class 300 (vacant industrial land) is included, as in Franklin.",
     ];
     let warn = false;
     if (failed > 0) {
       warn = true;
-      notes.push(`WARN: footprint join failed for ${failed} parcel(s); their SF is blank this cycle.`);
+      notes.push(`WARN: footprint join failed for ${failed} parcel(s); their SF is blank this cycle (first error: ${firstError ?? "time budget"}).`);
     }
     const dropped = attrs.length - rows.length;
     if (dropped > 0) {
