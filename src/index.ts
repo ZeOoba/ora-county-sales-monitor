@@ -21,7 +21,7 @@ import { hamilton } from "./counties/hamilton.js";
 import { indianaCounties } from "./counties/indiana.js";
 import { franklin } from "./counties/franklin.js";
 import { polk } from "./counties/polk.js";
-import type { CountyAdapter, PullMeta } from "./counties/types.js";
+import type { CountyAdapter, PullContext, PullMeta, SfCache } from "./counties/types.js";
 import {
   ALL_FLAGS,
   LATE_DAYS,
@@ -136,6 +136,8 @@ export interface SyncState {
    * upserted (a county left mid-way by a failed page must not lose it). Pruned with the window.
    */
   carry?: Record<string, string>;
+  /** Per-county parcel SF cache (county label -> SfCache). Replaced from each pull's meta; survives cycle end. */
+  sf?: Record<string, SfCache>;
   cycle?: CycleState;
 }
 
@@ -244,12 +246,13 @@ export async function processCounty(
   c: CountyAdapter,
   windowStart: string,
   waiter: () => Promise<void>,
+  ctx?: PullContext,
 ): Promise<CountyPull> {
   const memoKey = `${c.county}|${windowStart}`;
   const hit = pullMemo.get(memoKey);
   if (hit && Date.now() - hit.at < PULL_TTL_MS) return hit.p;
   const p = (async () => {
-    const { rows, meta } = await c.pull(windowStart, waiter);
+    const { rows, meta } = await c.pull(windowStart, waiter, ctx);
     const txns: Transaction[] = [];
     const dropped: DroppedGroup[] = [];
     for (const r of rollUp(rows)) {
@@ -371,7 +374,8 @@ worker.sync("countySalesSync", {
       const c = COUNTIES[cyc.countyIdx];
       let next: CycleState;
       try {
-        const { txns, meta, dropped } = await processCounty(c, windowStart, wait);
+        const { txns, meta, dropped } = await processCounty(c, windowStart, wait, { sfCache: st.sf?.[c.county] });
+        if (meta.sfCache) st.sf = { ...(st.sf ?? {}), [c.county]: meta.sfCache };
         if (meta.skipComps) {
           // Degraded pull (e.g. deed data unavailable): grouping would silently revert to the inference and
           // re-create rows the deed numbers already retired. Emit nothing for this county; coverage shows WARN.
@@ -441,6 +445,7 @@ worker.sync("countySalesSync", {
         baselineDate: st.baselineDate ?? today,
         seen,
         carry: Object.keys(carry).length ? carry : undefined,
+        sf: st.sf && Object.keys(st.sf).length ? st.sf : undefined,
       } satisfies SyncState,
     };
   },
@@ -456,16 +461,18 @@ worker.sync("countySalesCoverageSync", {
   mode: "incremental",
   schedule: "7d",
   execute: async (prev) => {
-    const p = prev as { date: string; idx: number } | undefined;
+    const p = prev as { date?: string; idx?: number; sf?: Record<string, SfCache> } | undefined;
     const today = p?.date ?? new Date().toISOString().slice(0, 10);
     const idx = p?.idx ?? 0;
+    let sf: Record<string, SfCache> = p?.sf ?? {};
     const windowStart = isoDaysAgo(today, LOOKBACK_DAYS);
 
     if (idx < COUNTIES.length) {
       const c = COUNTIES[idx];
       let change;
       try {
-        const { txns, meta } = await processCounty(c, windowStart, wait);
+        const { txns, meta } = await processCounty(c, windowStart, wait, { sfCache: sf[c.county] });
+        if (meta.sfCache) sf = { ...sf, [c.county]: meta.sfCache };
         change = coverageUpsert(c.county, c.state, today, windowStart, meta.warn ? "WARN" : "OK", {
           raw: meta.rawCount,
           txns,
@@ -478,14 +485,15 @@ worker.sync("countySalesCoverageSync", {
           notes: `Pull failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 1900),
         });
       }
-      return { changes: [change], hasMore: true, nextState: { date: today, idx: idx + 1 } };
+      return { changes: [change], hasMore: true, nextState: { date: today, idx: idx + 1, sf } };
     }
     return {
       changes: TIER_C.map((t) =>
         coverageUpsert(t.county, t.state, today, windowStart, "NO PUBLIC SALE PRICE", { notes: t.reason }),
       ),
       hasMore: false,
-      nextState: undefined,
+      // Only the SF cache outlives the cycle (no date/idx, so the next run starts a fresh cycle).
+      nextState: Object.keys(sf).length ? { sf } : undefined,
     };
   },
 });

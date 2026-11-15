@@ -153,3 +153,98 @@ test("parcelFootprintSf fails closed on a straddling neighbour and sums containe
   assert.equal(parcelFootprintSf(parcel, [poly(sq(10, 10, 20), null)]), null);
   assert.equal(parcelFootprintSf(parcel, [poly(sq(10, 10, 20), 400), poly(sq(60, 60, 10), 90, "DEMOLISHED")]), 400);
 });
+
+// --- Cross-cycle SF cache (adapter.pull with a stubbed CAGIS) ---
+import { hamilton, SF_CACHE_DAYS, daysBetween } from "../src/counties/hamilton.js";
+import type { SfCache } from "../src/counties/types.js";
+
+const square = (x: number, y: number, w: number) => [[[x, y], [x + w, y], [x + w, y + w], [x, y + w], [x, y]]];
+const todayIso = () => new Date().toISOString().slice(0, 10);
+const serialDaysAgo = (n: number) => excelSerial(new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10));
+
+/** Stub fetch: parcels A (x=0) and B (x=1000); building 1 in A (2,500 SF), building 2 in B (4,000 SF). */
+function stubCagis(opts: { failBuildings?: boolean } = {}) {
+  const orig = globalThis.fetch;
+  const posts: string[] = [];
+  const json = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (!init || init.method !== "POST") {
+      return json({
+        features: [
+          { attributes: rec({ PARCELID: "A", SALDAT: serialDaysAgo(10), SALAMT: 900000 }) },
+          { attributes: rec({ PARCELID: "B", SALDAT: serialDaysAgo(40), SALAMT: 600000, ADDRNO: "9" }) },
+        ],
+      });
+    }
+    const p = new URLSearchParams(String(init.body));
+    posts.push(`${u.includes("PlanimetricLayers") ? "bld" : "parcel"}:${p.get("where")}`);
+    if (!u.includes("PlanimetricLayers")) {
+      const ids = [...String(p.get("where")).matchAll(/'([^']+)'/g)].map((m) => m[1]);
+      return json({ features: ids.map((id) => ({ attributes: { PARCELID: id }, geometry: { rings: square(id === "A" ? 0 : 1000, 0, 100) } })) });
+    }
+    if (opts.failBuildings) throw new Error("connection reset");
+    if (p.get("geometry")) {
+      const x = JSON.parse(String(p.get("geometry"))).rings[0][0][0];
+      return json({ features: [{ attributes: { OBJECTID: x === 0 ? 1 : 2 } }] });
+    }
+    return json({
+      features: [
+        { attributes: { OBJECTID: 1, SQFT: 2500, STATUS: "E" }, geometry: { rings: square(10, 10, 50) } },
+        { attributes: { OBJECTID: 2, SQFT: 4000, STATUS: "E" }, geometry: { rings: square(1010, 10, 60) } },
+      ],
+    });
+  }) as typeof fetch;
+  return { posts, restore: () => (globalThis.fetch = orig) };
+}
+const noWait = async () => {};
+
+test("pull: first run joins and returns the cache; second run with it makes no footprint requests", async () => {
+  const s = stubCagis();
+  try {
+    const first = await hamilton.pull("2025-11-14", noWait, {});
+    assert.deepEqual(Object.keys(first.meta.sfCache ?? {}).sort(), ["A", "B"]);
+    assert.equal(first.meta.sfCache!.A[0], 2500);
+    assert.equal(first.rows.filter((r) => r.bldgSf !== null).length, 2);
+    s.posts.length = 0;
+    const second = await hamilton.pull("2025-11-14", noWait, { sfCache: first.meta.sfCache });
+    assert.equal(s.posts.length, 0, "fully cached pull must not touch the footprint layers");
+    assert.equal(second.rows.filter((r) => r.bldgSf !== null).length, 2);
+    assert.equal(second.rows.find((r) => r.parcelId === "B")!.bldgSf, 4000);
+    assert.match(second.meta.notes[0], /2 from the cross-cycle cache/);
+    assert.equal(second.meta.warn, false);
+  } finally {
+    s.restore();
+  }
+});
+
+test("pull: only uncached parcels are looked up; a failed lookup keeps the cached rest and WARNs", async () => {
+  const s = stubCagis({ failBuildings: true });
+  try {
+    const cache: SfCache = { A: [2500, todayIso()] };
+    const r = await hamilton.pull("2025-11-14", noWait, { sfCache: cache });
+    assert.ok(s.posts.every((p) => !p.includes("'A'")), "A is cached: never re-fetched");
+    assert.equal(r.rows.find((r2) => r2.parcelId === "A")!.bldgSf, 2500);
+    assert.equal(r.rows.find((r2) => r2.parcelId === "B")!.bldgSf, null);
+    assert.deepEqual(Object.keys(r.meta.sfCache ?? {}), ["A"], "unresolved B is not cached, so it is retried next cycle");
+    assert.equal(r.meta.warn, true);
+    assert.match(r.meta.notes.join(" "), /retried next cycle/);
+  } finally {
+    s.restore();
+  }
+});
+
+test("pull: a cache entry past SF_CACHE_DAYS is re-resolved; a cached 0 means no clean footprint (blank SF)", async () => {
+  const s = stubCagis();
+  try {
+    const old = new Date(Date.now() - (SF_CACHE_DAYS + 5) * 86_400_000).toISOString().slice(0, 10);
+    assert.equal(daysBetween(old, todayIso()), SF_CACHE_DAYS + 5);
+    const r = await hamilton.pull("2025-11-14", noWait, { sfCache: { A: [111, old], B: [0, todayIso()] } });
+    assert.equal(r.rows.find((x) => x.parcelId === "A")!.bldgSf, 2500, "stale entry replaced by a fresh lookup");
+    assert.equal(r.rows.find((x) => x.parcelId === "B")!.bldgSf, null, "cached 0 stays blank without a lookup");
+    assert.equal(r.meta.sfCache!.B[0], 0);
+    assert.ok(s.posts.every((p) => !p.includes("'B'")));
+  } finally {
+    s.restore();
+  }
+});
