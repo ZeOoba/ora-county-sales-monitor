@@ -1,7 +1,7 @@
 import { arcgisQuery, arcgisQueryPost, num, str, type Waiter } from "../http.js";
 import { NOMINAL_PRICE, type ParcelSale } from "../rules.js";
 import { dropGovernmentSales } from "./exempt.js";
-import type { CountyAdapter } from "./types.js";
+import type { CountyAdapter, SfCache } from "./types.js";
 
 /**
  * Hamilton County OH (Cincinnati) — CAGIS Countywide parcel layer, probed live 2026-11-14.
@@ -144,6 +144,12 @@ export function sumFootprints(features: { attributes: Record<string, unknown> }[
 
 /** Wall-clock budget for the whole footprint join; a Worker execute dies with a 504 near a minute. */
 const JOIN_BUDGET_MS = 28_000;
+/** A cached footprint SF is re-resolved after this many days (a new addition changes the footprint). */
+export const SF_CACHE_DAYS = 180;
+
+export function daysBetween(fromIso: string, toIso: string): number {
+  return Math.round((Date.parse(`${toIso}T00:00:00Z`) - Date.parse(`${fromIso}T00:00:00Z`)) / 86_400_000);
+}
 
 /**
  * PARCELID -> footprint SF (null = unknown). Cost model, because the Worker pacer allows ~4 req/s and an execute
@@ -317,7 +323,7 @@ export const hamilton: CountyAdapter = {
   state: "OH",
   market: "Cincinnati OH",
   deedGroups: true,
-  async pull(windowStart, wait) {
+  async pull(windowStart, wait, ctx) {
     const attrs = await arcgisQuery(
       LAYER,
       {
@@ -330,6 +336,7 @@ export const hamilton: CountyAdapter = {
     );
     const today = new Date().toISOString().slice(0, 10);
     // Footprint join only for priced, improved, readable-date rows: nominal/$0 transfers and bare land never get a $/SF.
+    // Newest sales first, so a join cut short by the time budget leaves the oldest comps for the next cycle.
     const pricedIds = [
       ...new Set(
         attrs
@@ -338,22 +345,51 @@ export const hamilton: CountyAdapter = {
             const d = isoFromSerial(a.SALDAT);
             return d !== null && d <= today;
           })
+          .sort((a, b) => (num(b.SALDAT) ?? 0) - (num(a.SALDAT) ?? 0))
           .map((a) => str(a.PARCELID))
           .filter(Boolean),
       ),
     ];
-    const { sf, failed, firstError } = await footprintSf(pricedIds, wait);
+    // Cache across cycles: a parcel's footprint SF barely changes, so only uncached (or stale) parcels are looked up
+    // and the gaps a slow CAGIS leaves close over a few runs.
+    const cache = ctx?.sfCache ?? {};
+    const hit = (id: string) => {
+      const e = cache[id];
+      return e && daysBetween(e[1], today) <= SF_CACHE_DAYS ? e : null;
+    };
+    const toResolve = pricedIds.filter((id) => !hit(id));
+    const joined = toResolve.length
+      ? await footprintSf(toResolve, wait)
+      : { sf: new Map<string, number | null>(), failed: 0, firstError: null as string | null };
+    const { failed, firstError } = joined;
+    const sf = new Map<string, number | null>();
+    const used: SfCache = {};
+    let fromCache = 0;
+    for (const id of pricedIds) {
+      if (joined.sf.has(id)) {
+        const v = joined.sf.get(id) ?? null;
+        sf.set(id, v);
+        used[id] = [v ?? 0, today];
+      } else {
+        const e = hit(id);
+        if (e) {
+          sf.set(id, e[0] > 0 ? e[0] : null);
+          used[id] = e;
+          fromCache++;
+        }
+      }
+    }
     const { rows, maxSale } = buildHamiltonRows(attrs, today, sf);
     const withSf = rows.filter((r) => r.bldgSf !== null).length;
     const notes: string[] = [
-      `Building SF is FOOTPRINT from the CAGIS building polygons wholly inside the parcel (not gross area: multi-story space is not counted, so $/SF is an upper bound there). ${withSf} of ${pricedIds.length} priced improved parcels joined; the rest stay SF-UNPUBLISHED. ` +
+      `Building SF is FOOTPRINT from the CAGIS building polygons wholly inside the parcel (not gross area: multi-story space is not counted, so $/SF is an upper bound there). ${withSf} of ${pricedIds.length} priced improved parcels joined (${fromCache} from the cross-cycle cache); the rest stay SF-UNPUBLISHED. ` +
         "Seller is the PREVIOUS owner on the parcel (inferred), not a published grantor. " +
         "Class 300 (vacant industrial land) is included, as in Franklin.",
     ];
     let warn = false;
     if (failed > 0) {
       warn = true;
-      notes.push(`WARN: footprint join failed for ${failed} parcel(s); their SF is blank this cycle (first error: ${firstError ?? "time budget"}).`);
+      notes.push(`WARN: footprint join failed for ${failed} parcel(s); their SF is blank this cycle and is retried next cycle (first error: ${firstError ?? "time budget"}).`);
     }
     const dropped = attrs.length - rows.length;
     if (dropped > 0) {
@@ -372,6 +408,6 @@ export const hamilton: CountyAdapter = {
     }
     const { kept, excludedSales } = dropGovernmentSales(rows);
     notes.push(`${excludedSales} government/public-institution sale(s) excluded.`);
-    return { rows: kept, meta: { rawCount: attrs.length, maxSaleDate: maxSale, notes, warn } };
+    return { rows: kept, meta: { rawCount: attrs.length, maxSaleDate: maxSale, notes, warn, sfCache: used } };
   },
 };
