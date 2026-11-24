@@ -127,8 +127,18 @@ interface CycleState {
 }
 export interface SyncState {
   v: 1;
-  /** Date of the first completed baseline cycle. Rows first seen on it are never LATE-POSTED. */
+  /**
+   * Date of the sync's first completed cycle. Kept for history only: LATE-POSTED is judged per county
+   * against `countyBaseline` (a county appended later, or one that failed on this cycle, has a later one).
+   */
   baselineDate?: string;
+  /**
+   * county -> date of that county's first cycle that emitted comps. Rows first seen on or before it are its
+   * backlog and are never LATE-POSTED. Absent: the county has not completed an emitting cycle yet.
+   */
+  countyBaseline?: Record<string, string>;
+  /** Set once `countyBaseline` has been seeded from pre-existing `seen` state (see seedCountyBaselines). */
+  baselineSeeded?: true;
   /** comp key → first-seen date. Pruned to the lookback window at cycle end. */
   seen: Record<string, string>;
   /**
@@ -268,12 +278,40 @@ export async function processCounty(
   return p;
 }
 
-function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string) {
+/**
+ * A county's LATE-POSTED baseline: the date of its first cycle that completed and emitted comps. null: no such
+ * cycle yet, so the cycle now running is its baseline (no flags). Audit 2026-11-23: one global baseline
+ * stamped the whole backlog of every county added later (or failed on the first cycle) LATE-POSTED.
+ */
+export function countyBaselineOf(st: SyncState, county: string): string | null {
+  return st.countyBaseline?.[county] ?? null;
+}
+
+/**
+ * One-time seed for state written before per-county baselines existed: each county that already has keys gets
+ * the earliest First Seen among them (the cycle its backlog was written). Runs ONCE, at the first execute after
+ * deploy, so afterwards keys left by a county's failed partial cycle can never become its baseline.
+ */
+export function seedCountyBaselines(st: SyncState): void {
+  if (st.baselineSeeded) return;
+  const seeded: Record<string, string> = { ...st.countyBaseline };
+  for (const [k, v] of Object.entries(st.seen)) {
+    const bar = k.indexOf("|");
+    if (bar < 1) continue;
+    const county = k.slice(0, bar);
+    if (st.countyBaseline?.[county]) continue;
+    if (!seeded[county] || v < seeded[county]) seeded[county] = v;
+  }
+  st.countyBaseline = Object.keys(seeded).length ? seeded : undefined;
+  st.baselineSeeded = true;
+}
+
+function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string, baseline: string | null) {
   const key = transactionKey(c.county, t);
   const firstSeen = st.seen[key] ?? st.carry?.[key] ?? today;
   if (st.carry) delete st.carry[key];
   st.seen[key] = firstSeen;
-  const postBaseline = !!st.baselineDate && firstSeen > st.baselineDate;
+  const postBaseline = baseline !== null && firstSeen > baseline;
   const lag = postBaseline ? daysBetween(t.saleDate, firstSeen) : null;
   const flags = [...t.flags];
   if (lag !== null && lag > LATE_DAYS) flags.push("LATE-POSTED");
@@ -365,6 +403,7 @@ worker.sync("countySalesSync", {
   schedule: "7d",
   execute: async (prev) => {
     const st: SyncState = (prev as SyncState | undefined)?.v === 1 ? (prev as SyncState) : { v: 1, seen: {} };
+    seedCountyBaselines(st);
     const today = st.cycle?.date ?? new Date().toISOString().slice(0, 10);
     const cyc: CycleState = st.cycle ?? { date: today, countyIdx: 0, page: 0 };
     const windowStart = isoDaysAgo(today, LOOKBACK_DAYS);
@@ -373,6 +412,8 @@ worker.sync("countySalesSync", {
     if (cyc.countyIdx < COUNTIES.length) {
       const c = COUNTIES[cyc.countyIdx];
       let next: CycleState;
+      // Read before this execute writes any key: on a county's first emitting cycle it is null (no flags).
+      const baseline = countyBaselineOf(st, c.county);
       try {
         const { txns, meta, dropped } = await processCounty(c, windowStart, wait, { sfCache: st.sf?.[c.county] });
         if (meta.sfCache) st.sf = { ...(st.sf ?? {}), [c.county]: meta.sfCache };
@@ -409,9 +450,14 @@ worker.sync("countySalesSync", {
             delete st.seen[stale];
           }
           if (cyc.pending) delete cyc.pending[key];
-          changes.push(compUpsert(c, t, st, today));
+          changes.push(compUpsert(c, t, st, today, baseline));
         }
         const done = (cyc.page + 1) * PAGE >= txns.length;
+        if (done && txns.length > 0 && !st.countyBaseline?.[c.county]) {
+          // The county's whole window was emitted: this cycle is its baseline. Pinned only here, so a cycle that
+          // throws on a later page, is degraded (skipComps) or returns nothing never becomes the baseline.
+          st.countyBaseline = { ...st.countyBaseline, [c.county]: today };
+        }
         // Anything still pending at the end of the county (replacement never emitted) is simply replanned next
         // cycle: its stale keys are still in `seen`.
         next = done
@@ -443,6 +489,8 @@ worker.sync("countySalesSync", {
       nextState: {
         v: 1,
         baselineDate: st.baselineDate ?? today,
+        countyBaseline: st.countyBaseline,
+        baselineSeeded: true,
         seen,
         carry: Object.keys(carry).length ? carry : undefined,
         sf: st.sf && Object.keys(st.sf).length ? st.sf : undefined,

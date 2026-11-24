@@ -7,7 +7,7 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "lint": "eslint src test",
-    "test": "tsx --test test/rules.test.ts test/transfer.test.ts test/exempt.test.ts test/cook.test.ts test/indiana.test.ts test/hamilton.test.ts",
+    "test": "tsx --test test/rules.test.ts test/transfer.test.ts test/exempt.test.ts test/cook.test.ts test/indiana.test.ts test/hamilton.test.ts test/baseline.test.ts",
     "simulate": "tsx test/simulate.ts",
     "carry": "tsx test/carry.ts",
     "migrate": "tsx test/migrate.ts",
