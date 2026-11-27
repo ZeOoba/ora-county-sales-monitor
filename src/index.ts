@@ -288,22 +288,70 @@ export function countyBaselineOf(st: SyncState, county: string): string | null {
 }
 
 /**
- * One-time seed for state written before per-county baselines existed: each county that already has keys gets
- * the earliest First Seen among them (the cycle its backlog was written). Runs ONCE, at the first execute after
- * deploy, so afterwards keys left by a county's failed partial cycle can never become its baseline.
+ * The deploy gate for the one-time seed, as data: county -> the date of a cycle verified (against the Coverage
+ * database) to have COMPLETED with comps for that county. `seen` alone cannot tell a completed cycle from a
+ * partial one, so a derived seed date is trusted only when it equals the reviewed date here.
+ *
+ * Verified 2026-11-27 from live state (no cycle in progress) + Coverage rows: 2026-10-02 OK for Baltimore County
+ * (38), Franklin (169), Polk (64); 2026-11-14 OK/WARN with comps for Cook (256), Boone IN (13), Hamilton IN (9),
+ * Hancock IN (1, WARN), Marion IN (11). Hamilton: the 11-14 Coverage row is ERROR (its own pull failed) but the
+ * comps sync wrote 194 keys that day, not page-aligned, against 193 transactions on the 11-15 Coverage rerun, so
+ * its comps cycle completed. Inert once `baselineSeeded` is set.
  */
-export function seedCountyBaselines(st: SyncState): void {
-  if (st.baselineSeeded) return;
-  const seeded: Record<string, string> = { ...st.countyBaseline };
+export const SEED_VERIFIED: Record<string, string> = {
+  "Baltimore County": "2026-10-02",
+  Franklin: "2026-10-02",
+  Polk: "2026-10-02",
+  Cook: "2026-11-14",
+  Hamilton: "2026-11-14",
+  "Boone IN": "2026-11-14",
+  "Hamilton IN": "2026-11-14",
+  "Hancock IN": "2026-11-14",
+  "Marion IN": "2026-11-14",
+};
+
+/**
+ * One-time seed for state written before per-county baselines existed. A county with keys gets its reviewed date
+ * from `verified`: that is a cycle known to have completed, so it is right whether the derived date (earliest
+ * First Seen) is earlier (keys left by a partial cycle before it: backlog, never LATE-POSTED) or later (its
+ * cohort pruned since review). A mismatch is logged. A county with keys but NO reviewed date is refused: it stays
+ * unseeded and its next fully emitted cycle pins its baseline. That cost is PERMANENT for its existing rows: any
+ * row first seen before the re-baseline date is never LATE-POSTED again (until pruned), so keep the map complete.
+ * Deferred while a cycle is in progress (a deploy that lands mid-cycle): seeding then could pin a partial cycle,
+ * so it waits for the next cycle's first execute. During that deferred cycle every county's baseline is null, so
+ * existing LATE-POSTED flags are cleared for one cycle and restored by the next. Returns the refused counties.
+ */
+export function seedCountyBaselines(st: SyncState, verified: Record<string, string> = SEED_VERIFIED): string[] {
+  if (st.baselineSeeded) return [];
+  if (st.cycle && (st.cycle.countyIdx > 0 || st.cycle.page > 0)) return [];
+  const derived: Record<string, string> = {};
   for (const [k, v] of Object.entries(st.seen)) {
     const bar = k.indexOf("|");
     if (bar < 1) continue;
     const county = k.slice(0, bar);
     if (st.countyBaseline?.[county]) continue;
-    if (!seeded[county] || v < seeded[county]) seeded[county] = v;
+    if (!derived[county] || v < derived[county]) derived[county] = v;
+  }
+  const seeded: Record<string, string> = { ...st.countyBaseline };
+  const refused: string[] = [];
+  for (const [county, date] of Object.entries(derived)) {
+    const ok = verified[county];
+    if (!ok) {
+      refused.push(county);
+      continue;
+    }
+    if (ok !== date) console.error(`[baseline] ${county}: derived ${date} differs from reviewed ${ok}; seeding the reviewed date`);
+    seeded[county] = ok;
+  }
+  if (refused.length) {
+    console.error(
+      `[baseline] seed refused (no reviewed date) for ${refused.map((c) => `${c} (derived ${derived[c]})`).join(", ")}: ` +
+        "each re-baselines on its next fully emitted cycle; its existing rows lose LATE-POSTED permanently",
+    );
   }
   st.countyBaseline = Object.keys(seeded).length ? seeded : undefined;
   st.baselineSeeded = true;
+  return refused;
 }
 
 function compUpsert(c: CountyAdapter, t: Transaction, st: SyncState, today: string, baseline: string | null) {
@@ -453,9 +501,10 @@ worker.sync("countySalesSync", {
           changes.push(compUpsert(c, t, st, today, baseline));
         }
         const done = (cyc.page + 1) * PAGE >= txns.length;
-        if (done && txns.length > 0 && !st.countyBaseline?.[c.county]) {
+        if (done && txns.length > 0 && st.baselineSeeded && !st.countyBaseline?.[c.county]) {
           // The county's whole window was emitted: this cycle is its baseline. Pinned only here, so a cycle that
           // throws on a later page, is degraded (skipComps) or returns nothing never becomes the baseline.
+          // Never before the seed has run: a deferred (mid-cycle deploy) cycle must not pre-empt a verified seed.
           st.countyBaseline = { ...st.countyBaseline, [c.county]: today };
         }
         // Anything still pending at the end of the county (replacement never emitted) is simply replanned next
@@ -490,7 +539,8 @@ worker.sync("countySalesSync", {
         v: 1,
         baselineDate: st.baselineDate ?? today,
         countyBaseline: st.countyBaseline,
-        baselineSeeded: true,
+        // Carried, never stamped: a seed deferred by a mid-cycle deploy is still owed at the next cycle start.
+        baselineSeeded: st.baselineSeeded,
         seen,
         carry: Object.keys(carry).length ? carry : undefined,
         sf: st.sf && Object.keys(st.sf).length ? st.sf : undefined,
