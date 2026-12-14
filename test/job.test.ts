@@ -7,6 +7,7 @@ import type { CountyAdapter } from "../src/counties/types.js";
 import { COMPS, COVERAGE, readProps, toNotion } from "../src/job/values.js";
 import { NotionClient, NotionError } from "../src/job/notion.js";
 import { runWeekly, rebuildState } from "../src/job/weekly.js";
+import { JobError } from "../src/job/errors.js";
 import { migrate } from "../src/job/migrate.js";
 import { cli, describe } from "../src/job/cli.js";
 
@@ -25,7 +26,9 @@ class FakeNotion {
   log: string[] = [];
   fail: (op: string, body: unknown) => boolean = () => false;
   private n = 0;
-  async queryAll(ds: string) {
+  sorts: string[] = [];
+  async queryAll(ds: string, sortBy: string) {
+    this.sorts.push(`${ds}:${sortBy}`);
     return this.pages.filter((p) => p.ds === ds && !p.in_trash).map((p) => ({ id: p.id, properties: p.properties }));
   }
   async create(ds: string, properties: Record<string, unknown>) {
@@ -506,4 +509,123 @@ test("a sale the engine could not turn into a row marks the county ERROR, not OK
   rows.B = [];
   assert.equal(cov(n, "B").Status, "ERROR");
   assert.equal(r.ok, false);
+});
+
+test("a same-day rerun whose saves fail keeps the day's baseline, says WARN, and still fails the run", async () => {
+  rows.A = [sale({})];
+  rows.B = [sale({ parcelId: "B1" })];
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  n.fail = (op, body) => op === "update" && "Comp Key" in (body as object) && JSON.stringify(body).includes('"B|');
+  fresh();
+  const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.B = [];
+  assert.equal(r.ok, false);
+  assert.equal(cov(n, "B").Status, "WARN");
+  assert.equal(cov(n, "B").Transactions, 1);
+  assert.match(cov(n, "B").Notes as string, /failed to save/);
+});
+
+test("an earlier ERROR or empty row from today is replaced, not kept", async () => {
+  rows.A = [sale({})];
+  rows.B = new Error("HTTP 500");
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  assert.equal(cov(n, "B").Status, "ERROR");
+  rows.B = [];
+  fresh();
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  assert.equal(cov(n, "B").Status, "OK");
+  rows.B = new Error("HTTP 500");
+  fresh();
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.B = [];
+  assert.equal(cov(n, "B").Status, "ERROR", "an OK row with no sales is not worth keeping over a failure");
+});
+
+test("saving stops at a deadline so Coverage is always recorded inside the hour", async () => {
+  rows.A = Array.from({ length: 8 }, (_, i) => sale({ parcelId: `Q${i}`, saleDate: ago(40 + i) }));
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  const create = n.create.bind(n);
+  let saved = 0;
+  n.create = async (ds, p) => {
+    if (ds === "c") { saved++; skew += 10 * 60_000; }
+    return create(ds, p);
+  };
+  const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
+  assert.equal(saved, 4, "0, 10, 20 and 30 minutes in; not 40");
+  assert.equal(cov(n, "A").Status, "ERROR");
+  assert.equal(cov(n, "B").Status, "OK");
+  assert.equal(r.ok, false);
+});
+
+test("command line: dry-run writes nothing, a bad week fails, and the removal limit is passed on", async () => {
+  const env = { NOTION_COMPS_DS: "c", NOTION_COVERAGE_DS: "v", MIGRATION_VERIFIED: "true" };
+  rows.A = [sale({}), sale({ parcelId: "P2", saleDate: ago(80) })];
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  assert.equal(await cli("dry-run", env, n, quiet), true);
+  assert.deepEqual(n.log, []);
+  assert.deepEqual(n.sorts, ["c:Comp Key", "v:Coverage Key"]);
+  rows.B = new Error("HTTP 500");
+  fresh();
+  assert.equal(await cli("weekly", env, n, quiet), false);
+  rows.B = [];
+  const m = regroup();
+  fresh();
+  assert.equal(await cli("weekly", { ...env, MAX_REMOVALS: "1" }, m, quiet), false);
+  assert.ok(!m.log.includes("trash"));
+  fresh();
+  assert.equal(await cli("weekly", { ...env, MAX_REMOVALS: "2" }, m, quiet), true);
+  assert.ok(m.log.includes("trash"));
+});
+
+test("command line: a difference in Coverage alone fails the migration check; copy errors print no detail", async () => {
+  const env = { NOTION_COMPS_DS: "c", NOTION_COVERAGE_DS: "v", NOTION_OLD_COMPS_DS: "oldc", NOTION_OLD_COVERAGE_DS: "oldv" };
+  const n = start();
+  const covRow = (notes: string) => response(toNotion({ "Coverage Key": [["A|OH|2026-01-01"]], Notes: [[notes]] } as never, COVERAGE));
+  n.pages.push({ id: "o", ds: "oldv", properties: covRow("x") }, { id: "w", ds: "v", properties: covRow("x") });
+  assert.equal(await cli("migrate-check", env, n, quiet), true);
+  n.pages.find((p) => p.id === "w")!.properties = covRow("y");
+  assert.equal(await cli("migrate-check", env, n, quiet), false);
+  const m = start();
+  m.pages.push({ id: "w1", ds: "oldc", properties: seed("A|P1|2026-01-01|5", "2026-10-02") });
+  m.create = async () => { throw new Error("PLANTED"); };
+  const out: string[] = [];
+  assert.equal(await cli("migrate", env, m, { pauseMs: 0, log: (l) => out.push(l) }), false);
+  assert.ok(!out.join().includes("PLANTED"));
+});
+
+test("which Notion errors count as an outage, and what may be printed", () => {
+  const out = (s: number) => new NotionError(s, "x").outage;
+  assert.deepEqual([0, 429, 500, 503, 529].map(out), [true, true, true, true, true]);
+  assert.deepEqual([400, 401, 404, 409].map(out), [false, false, false, false]);
+  assert.equal(describe(new JobError("NOTION_TOKEN is not set")), "NOTION_TOKEN is not set");
+});
+
+test("same-day reruns: a good one updates the row, a repeated failure stays ERROR, a failed removal shows", async () => {
+  rows.A = [sale({})];
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.A = [sale({}), sale({ parcelId: "P3", saleDate: ago(50) })];
+  fresh();
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  assert.equal(cov(n, "A").Transactions, 2);
+
+  // The two parcels turn out to be one deed over the size cap: no row replaces the stale one, and removing it fails.
+  rows.A = ["P1", "P9"].map((parcelId) => sale({ parcelId, conveyNumber: "D1", bldgSf: 100_000 } as never));
+  n.fail = (op) => op === "trash";
+  fresh();
+  const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
+  assert.equal(r.ok, false);
+  assert.equal(cov(n, "A").Status, "WARN");
+  assert.match(cov(n, "A").Notes as string, /failed to save/);
+
+  rows.A = [sale({})];
+  const m = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  m.fail = (op, body) => op === "update" && "Comp Key" in (body as object);
+  for (let i = 0; i < 2; i++) {
+    await runWeekly(m, DS, { dryRun: false, ...quiet });
+    assert.equal(cov(m, "A").Status, "ERROR");
+    fresh();
+  }
 });
