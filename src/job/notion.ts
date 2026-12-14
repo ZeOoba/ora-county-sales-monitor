@@ -67,18 +67,24 @@ export class NotionClient implements Store {
   }
 
   async queryAll(dataSource: string): Promise<NotionPage[]> {
-    const out: NotionPage[] = [];
+    const out = new Map<string, NotionPage>();
     let cursor: string | undefined;
     for (;;) {
       const r = (await this.call(
         "POST",
         `data_sources/${dataSource}/query`,
-        { page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) },
+        // Sorted, because Notion promises no stable order between pages otherwise; archived rows still count as saved.
+        {
+          page_size: 100,
+          sorts: [{ timestamp: "created_time", direction: "ascending" }],
+          archive_status: "all",
+          ...(cursor ? { start_cursor: cursor } : {}),
+        },
         true,
       )) as { results: NotionPage[]; has_more: boolean; next_cursor: string | null; request_status?: { type: string } };
       if (r.request_status?.type === "incomplete") throw new Error("Notion query result is incomplete (10,000-row limit)");
-      out.push(...r.results);
-      if (!r.has_more) return out;
+      for (const p of r.results) out.set(p.id, p);
+      if (!r.has_more) return [...out.values()];
       if (!r.next_cursor) throw new Error("Notion query result is incomplete (no cursor)");
       cursor = r.next_cursor;
     }

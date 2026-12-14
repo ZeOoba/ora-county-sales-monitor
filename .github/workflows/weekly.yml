@@ -11,6 +11,10 @@ on:
         type: choice
         default: dry-run
         options: [dry-run, migrate-check, migrate, weekly]
+      max_removals:
+        description: Only after review - allow this many stale rows to be removed in this run (blank = 50)
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -35,20 +39,24 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-      # No install scripts: nothing but this repo's own code runs in the job that holds the key.
+      # No install scripts. The key is given to the last step only, not to the install.
       - run: npm ci --ignore-scripts
       - name: Run
         env:
           MODE: ${{ github.event_name == 'schedule' && 'weekly' || inputs.mode }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
-          NOTION_COMPS_DS: ${{ vars.NOTION_COMPS_DS }}
-          NOTION_COVERAGE_DS: ${{ vars.NOTION_COVERAGE_DS }}
-          NOTION_OLD_COMPS_DS: ${{ vars.NOTION_OLD_COMPS_DS }}
-          NOTION_OLD_COVERAGE_DS: ${{ vars.NOTION_OLD_COVERAGE_DS }}
+          # Secrets, not variables: the runner prints every env value in this public log and masks only secrets.
+          NOTION_COMPS_DS: ${{ secrets.NOTION_COMPS_DS }}
+          NOTION_COVERAGE_DS: ${{ secrets.NOTION_COVERAGE_DS }}
+          NOTION_OLD_COMPS_DS: ${{ secrets.NOTION_OLD_COMPS_DS }}
+          NOTION_OLD_COVERAGE_DS: ${{ secrets.NOTION_OLD_COVERAGE_DS }}
+          MIGRATION_VERIFIED: ${{ vars.MIGRATION_VERIFIED }}
+          MAX_REMOVALS: ${{ inputs.max_removals }}
           FOOTPRINT_BUDGET_MS: '240000'
         run: npx --no-install tsx src/job/main.ts "$MODE"
 
-  # GitHub disables schedules in a public repo after 60 days without repository activity; re-enabling resets that clock.
+  # GitHub disables schedules in a public repo after 60 days without repository activity; re-enabling is the
+  # usual way to reset that clock (not documented by GitHub). If it ever fails, the Monday health check sees stale Coverage.
   # A separate job, so the key and the write permission are never in the same place.
   keepalive:
     if: github.event_name == 'schedule' && vars.WEEKLY_ENABLED == 'true'

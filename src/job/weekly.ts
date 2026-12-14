@@ -3,8 +3,8 @@
  * from the databases and writes applied only after every pull is finished. See docs/plans/2026-12-14-github-weekly-job.md.
  */
 import worker, { COUNTIES, SEED_VERIFIED, type SyncState } from "../index.js";
-import type { SfCache } from "../counties/types.js";
-import type { Store } from "./notion.js";
+import type { CountyAdapter, PullMeta, SfCache } from "../counties/types.js";
+import { NotionError, type Store } from "./notion.js";
 import { COMPS, COVERAGE, plainFromCells, readProps, writeProps, type Cell, type Row, type Schema } from "./values.js";
 
 export interface DataSources {
@@ -17,11 +17,15 @@ export interface Loaded {
 }
 export interface RunOptions {
   dryRun: boolean;
+  /** Reviewed override of MAX_TRASH for one run. */
+  maxRemovals?: number;
   log?: (line: string) => void;
 }
 
 /** More stale rows than this in one run means something is wrong with the grouping, not with the rows. */
 const MAX_TRASH = 50;
+/** After this many saves fail in a row Notion is down: stop, so the run still has time to record Coverage. */
+const GIVE_UP = 5;
 const RETIRED = /^Pull failed: .*export unavailable:/;
 
 type Change = { type: "upsert"; key: string; properties: Record<string, Cell> } | { type: "delete"; key: string };
@@ -32,7 +36,11 @@ export async function load(store: Store, dataSource: string, schema: Schema, key
   for (const p of await store.queryAll(dataSource)) {
     const props = readProps(p.properties, schema);
     const key = props[keyProp] as string;
-    if (!key) throw new Error(`a row in the database has no ${keyProp}`);
+    if (!key) {
+      // The empty row Notion adds when someone clicks "New" is harmless; a row with content but no key is not.
+      if (Object.values(props).every((v) => v === null || v === "" || (Array.isArray(v) && !v.length))) continue;
+      throw new Error(`a row in the database has no ${keyProp}`);
+    }
     if (out.has(key)) throw new Error(`duplicate ${keyProp} in the database; resolve it before running`);
     out.set(key, { id: p.id, props });
   }
@@ -42,7 +50,8 @@ export async function load(store: Store, dataSource: string, schema: Schema, key
 /** The engine's sync state, derived from what is already saved. */
 export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
   const seen: Record<string, string> = {};
-  const hamilton: SfCache = {};
+  // Until a run has saved the cache itself, start from the footprints already on single-parcel comps.
+  let hamilton: SfCache = {};
   for (const { props: p } of comps) {
     const first = p["First Seen"] as string | null;
     if (!first) throw new Error("a comps row has no First Seen date");
@@ -52,6 +61,11 @@ export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
       hamilton[p["Parcel ID"] as string] = [p["Building SF"] as number, first];
     }
   }
+  const cached = coverage
+    .filter(({ props: p }) => p.County === "Hamilton" && p["SF Cache"])
+    .sort((a, b) => (a.props["Run Date"] as string).localeCompare(b.props["Run Date"] as string))
+    .at(-1);
+  if (cached) hamilton = JSON.parse(cached.props["SF Cache"] as string) as SfCache;
   const countyBaseline: Record<string, string> = {};
   for (const { props: p } of coverage) {
     if (!["OK", "WARN"].includes(p.Status as string) || !((p.Transactions as number | null) ?? 0)) continue;
@@ -65,6 +79,32 @@ export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
     baselineSeeded: true,
     sf: Object.keys(hamilton).length ? { Hamilton: hamilton } : undefined,
   };
+}
+
+/**
+ * One pull per county per run, shared by both syncs: without this the Coverage sync pulls a failed (or expired)
+ * county again and can record OK for a county whose comps were never saved.
+ */
+async function withSharedPulls<T>(run: (outcome: Map<string, PullMeta>) => Promise<T>): Promise<T> {
+  const originals = COUNTIES.map((c) => c.pull);
+  const outcome = new Map<string, PullMeta>();
+  COUNTIES.forEach((c, i) => {
+    let once: ReturnType<CountyAdapter["pull"]> | undefined;
+    c.pull = (windowStart, wait, ctx) => {
+      once ??= originals[i].call(c, windowStart, wait, ctx).then((r) => {
+        outcome.set(c.county, r.meta);
+        return r;
+      });
+      return once;
+    };
+  });
+  try {
+    return await run(outcome);
+  } finally {
+    COUNTIES.forEach((c, i) => {
+      c.pull = originals[i];
+    });
+  }
 }
 
 async function drive(sync: string, start: unknown): Promise<Change[]> {
@@ -95,62 +135,92 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
 
   const state = rebuildState([...comps.values()], [...coverage.values()]);
   const sf = state.sf;
-  const compChanges = await drive("countySalesSync", state);
-  const covChanges = await drive("countySalesCoverageSync", sf ? { sf } : undefined);
+  const { compChanges, covChanges, outcome } = await withSharedPulls(async (outcome) => ({
+    compChanges: await drive("countySalesSync", state),
+    covChanges: await drive("countySalesCoverageSync", sf ? { sf } : undefined),
+    outcome,
+  }));
 
   const planned = { creates: 0, updates: 0, deletes: 0 };
-  const perCounty = new Map<string, { ups: { key: string; row: Row }[]; dels: string[] }>();
-  for (const c of COUNTIES) perCounty.set(c.county, { ups: [], dels: [] });
+  // `ups` is keyed: two deeds can share a comp key (same parcel, date and price), and the Worker merged them, last one wins.
+  const perCounty = new Map<string, { ups: Map<string, Row>; emitted: number; dels: string[] }>();
+  for (const c of COUNTIES) perCounty.set(c.county, { ups: new Map(), emitted: 0, dels: [] });
   for (const c of compChanges) {
     const slot = perCounty.get(c.key.split("|")[0])!;
     if (c.type === "delete") {
       slot.dels.push(c.key);
       planned.deletes++;
     } else {
-      slot.ups.push({ key: c.key, row: plainFromCells(c.properties, COMPS) });
-      planned[comps.has(c.key) ? "updates" : "creates"]++;
+      slot.emitted++;
+      if (!slot.ups.has(c.key)) planned[comps.has(c.key) ? "updates" : "creates"]++;
+      slot.ups.set(c.key, plainFromCells(c.properties, COMPS));
     }
   }
   log(`planned: ${planned.creates} new, ${planned.updates} refreshed, ${planned.deletes} regrouped away`);
-  const tooMany = planned.deletes > MAX_TRASH;
-  if (tooMany) log(`refusing to remove ${planned.deletes} rows (limit ${MAX_TRASH}); nothing will be removed`);
+  for (const [county, { ups, emitted }] of perCounty) {
+    if (emitted > ups.size) log(`${county}: ${emitted - ups.size} sale(s) share a key with another and were merged`);
+  }
+  const limit = opts.maxRemovals ?? MAX_TRASH;
+  const tooMany = planned.deletes > limit;
+  if (tooMany) log(`refusing to remove ${planned.deletes} rows (limit ${limit}); nothing will be removed`);
 
   const failed = new Map<string, number>();
+  let streak = 0;
+  /** True when saved. Gives up on the rest once Notion has failed GIVE_UP times in a row. */
+  const attempt = async (county: string, what: string, op: () => Promise<void>): Promise<boolean> => {
+    let why = "skipped: Notion is not accepting saves";
+    if (streak < GIVE_UP) {
+      try {
+        await op();
+        streak = 0;
+        return true;
+      } catch (e) {
+        streak++;
+        why = e instanceof NotionError ? e.message : "unexpected error";
+      }
+    }
+    if (!failed.has(county)) log(`${county}: ${what} failed (${why})`);
+    failed.set(county, (failed.get(county) ?? 0) + 1);
+    return false;
+  };
   if (!opts.dryRun) {
     for (const [county, { ups, dels }] of perCounty) {
-      let bad = 0;
-      for (const u of ups) {
-        const old = comps.get(u.key);
-        const props = writeProps(u.row, COMPS);
-        try {
-          await (old ? store.update(old.id, props) : store.create(ds.comps, props));
-        } catch (e) {
-          if (!bad++) log(`${county}: save failed (${e instanceof Error ? e.message : "unknown"})`);
-        }
+      for (const [key, row] of ups) {
+        const old = comps.get(key);
+        const props = writeProps(row, COMPS);
+        await attempt(county, "save", () => (old ? store.update(old.id, props) : store.create(ds.comps, props)));
       }
       // Only once every replacement is saved: a stale row left behind is replanned next run, a lost one is not.
-      if (!bad && !tooMany) {
-        for (const key of dels) {
-          try {
-            await store.trash(comps.get(key)!.id);
-          } catch (e) {
-            if (!bad++) log(`${county}: removal failed (${e instanceof Error ? e.message : "unknown"})`);
-          }
-        }
+      if (!failed.has(county) && !tooMany) {
+        for (const key of dels) await attempt(county, "removal", () => store.trash(comps.get(key)!.id));
       }
-      if (bad) failed.set(county, bad);
     }
   }
 
   let ok = !tooMany && !failed.size;
+  streak = 0; // Coverage is always attempted: it is where a failure is recorded.
   for (const c of covChanges) {
     if (c.type !== "upsert") continue;
     const row = plainFromCells(c.properties, COVERAGE);
     const county = row.County as string;
     const bad = failed.get(county);
-    if (bad) {
+    const slot = perCounty.get(county);
+    const meta = outcome.get(county);
+    const error = (why: string) => {
       row.Status = "ERROR";
-      row.Notes = `${bad} comps row(s) failed to save this run. ${row.Notes}`;
+      row.Notes = `${why} ${row.Notes}`;
+      ok = false;
+    };
+    if (county === "Hamilton" && meta?.sfCache) row["SF Cache"] = JSON.stringify(meta.sfCache);
+    if (bad) error(`${bad} comps row(s) failed to save this run.`);
+    else if (tooMany && slot?.dels.length) error(`${slot.dels.length} stale row(s) were not removed: over the removal limit.`);
+    else if (meta?.skipComps) {
+      // Nothing was saved for this county. No transaction count, so this run can never become its baseline.
+      if (row.Status === "OK") row.Status = "WARN";
+      row.Transactions = null;
+      row.Notes = `Degraded pull: no comps saved this run. ${row.Notes}`;
+    } else if (slot && meta && row.Status !== "ERROR" && slot.emitted !== row.Transactions) {
+      error("Not every sale reached the save step.");
     } else if (row.Status === "ERROR") {
       if (RETIRED.test(row.Notes as string)) row.Status = "SOURCE UNAVAILABLE";
       else ok = false;
@@ -159,12 +229,8 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
     if (opts.dryRun) continue;
     const old = coverage.get(c.key);
     const props = writeProps(row, COVERAGE);
-    try {
-      await (old ? store.update(old.id, props) : store.create(ds.coverage, props));
-    } catch (e) {
-      ok = false;
-      log(`${county}: coverage save failed (${e instanceof Error ? e.message : "unknown"})`);
-    }
+    failed.delete(county);
+    if (!(await attempt(county, "coverage save", () => (old ? store.update(old.id, props) : store.create(ds.coverage, props))))) ok = false;
   }
   return { ok, planned };
 }

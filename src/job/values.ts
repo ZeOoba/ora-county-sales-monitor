@@ -48,6 +48,8 @@ export const COVERAGE: Schema = {
   "Newest Sale Date": "date",
   "Newest Entry Date": "date",
   Notes: "rich_text",
+  /** Job memory, Hamilton's rows only: parcel -> [footprint SF or 0, date looked up], as JSON. */
+  "SF Cache": "rich_text",
 };
 
 /** The Workers SDK's cell value: [] for blank, [["text"]], or a date mention. */
@@ -72,8 +74,8 @@ function cellToPlain(kind: Kind, cell: Cell, name: string): Plain {
   return text;
 }
 
-/** Notion accepts at most 2,000 characters per text object. */
-const chunks = (s: string) => (s.match(/[\s\S]{1,2000}/g) ?? []).map((content) => ({ text: { content } }));
+/** Notion accepts at most 2,000 characters per text object; split on whole code points, with room to spare. */
+const chunks = (s: string) => (s.match(/[\s\S]{1,1900}/gu) ?? []).map((content) => ({ text: { content } }));
 
 /** Plain row -> REST `properties`. Blank values are sent explicitly, so an update clears them. */
 export function writeProps(row: Row, schema: Schema): Record<string, unknown> {

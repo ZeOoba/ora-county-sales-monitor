@@ -18,9 +18,15 @@ async function main(): Promise<boolean> {
     const opts = { dryRun: mode === "migrate-check" };
     const a = await migrate(store, env("NOTION_OLD_COMPS_DS"), ds.comps, COMPS, opts);
     const b = await migrate(store, env("NOTION_OLD_COVERAGE_DS"), ds.coverage, COVERAGE, opts);
-    return opts.dryRun || a.missing + a.mismatched + b.missing + b.mismatched === 0;
+    return a.missing + a.mismatched + b.missing + b.mismatched === 0;
   }
-  if (mode === "weekly" || mode === "dry-run") return (await runWeekly(store, ds, { dryRun: mode === "dry-run" })).ok;
+  if (mode === "weekly" || mode === "dry-run") {
+    // Run before the copy is complete and every missing row would be recreated with today's First Seen.
+    if (mode === "weekly" && process.env.MIGRATION_VERIFIED !== "true") throw new Error("MIGRATION_VERIFIED is not true");
+    const raw = process.env.MAX_REMOVALS?.trim();
+    if (raw && !/^\d{1,4}$/.test(raw)) throw new Error("MAX_REMOVALS must be a whole number");
+    return (await runWeekly(store, ds, { dryRun: mode === "dry-run", maxRemovals: raw ? Number(raw) : undefined })).ok;
+  }
   throw new Error("usage: main.ts <dry-run|migrate-check|migrate|weekly>");
 }
 

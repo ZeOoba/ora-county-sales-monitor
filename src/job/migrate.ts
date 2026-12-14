@@ -1,5 +1,9 @@
-/** One-time copy of a Worker database into a job database. Idempotent by key; the source is only read. */
-import type { Store } from "./notion.js";
+/**
+ * One-time copy of a Worker database into a job database. Idempotent by key; the source is only read. EVERY source row
+ * is compared on every run, so a row that was already there but differs is reported. Meaningful until the first weekly
+ * run, which refreshes rows and so makes them differ from the old copy.
+ */
+import { NotionError, type Store } from "./notion.js";
 import { load, type RunOptions } from "./weekly.js";
 import { COMPS, writeProps, type Row, type Schema } from "./values.js";
 
@@ -16,24 +20,25 @@ export async function migrate(store: Store, from: string, to: string, schema: Sc
   const target = await load(store, to, schema, keyProp);
   const missing = [...source].filter(([k]) => !target.has(k));
   log(`${keyProp}: ${source.size} in the old database, ${target.size} in the new, ${missing.length} to copy`);
-  if (opts.dryRun) return { copied: 0, missing: missing.length, mismatched: 0 };
   let failed = 0;
-  for (const [, { props }] of missing) {
-    try {
-      await store.create(to, writeProps(props, schema));
-    } catch {
-      failed++;
+  if (!opts.dryRun) {
+    for (const [, { props }] of missing) {
+      try {
+        await store.create(to, writeProps(props, schema));
+      } catch (e) {
+        if (!failed++) log(`copy failed (${e instanceof NotionError ? e.message : "unexpected error"})`);
+      }
     }
+    if (failed) log(`${failed} row(s) failed to copy; run the migration again`);
   }
-  if (failed) log(`${failed} row(s) failed to copy; run the migration again`);
-  const after = await load(store, to, schema, keyProp);
+  const after = opts.dryRun ? target : await load(store, to, schema, keyProp);
   let absent = 0;
   let mismatched = 0;
-  for (const [k] of missing) {
+  for (const [k, { props }] of source) {
     const got = after.get(k);
     if (!got) absent++;
-    else if (!same(source.get(k)!.props, got.props)) mismatched++;
+    else if (!same(props, got.props)) mismatched++;
   }
-  log(`copied ${missing.length - absent}, still missing ${absent}, different after copy ${mismatched}`);
-  return { copied: missing.length - absent, missing: absent, mismatched };
+  log(`compared ${source.size}: ${absent} missing, ${mismatched} different`);
+  return { copied: missing.length - (opts.dryRun ? missing.length : absent), missing: absent, mismatched };
 }
