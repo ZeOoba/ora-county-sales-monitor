@@ -30,6 +30,9 @@ const MAX_TRASH = 50;
 /** After this many outage errors in a row, wait once; if Notion is still down, stop so Coverage can still be recorded. */
 const GIVE_UP = 5;
 const PAUSE_MS = 60_000;
+/** Minutes into the run after which no new comps save, then no new Coverage save, is started: GitHub kills it at 60. */
+const COMPS_DEADLINE_MS = 35 * 60_000;
+const COVERAGE_DEADLINE_MS = 50 * 60_000;
 const RETIRED = /^Pull failed: .*export unavailable:/;
 
 type Change = { type: "upsert"; key: string; properties: Record<string, Cell> } | { type: "delete"; key: string };
@@ -150,6 +153,7 @@ async function drive(sync: string, start: unknown): Promise<Change[]> {
 
 export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions) {
   const log = opts.log ?? console.log;
+  const started = Date.now();
   const comps = await load(store, ds.comps, COMPS, "Comp Key");
   const coverage = await load(store, ds.coverage, COVERAGE, "Coverage Key");
   if (!comps.size) throw new JobError("the comps database is empty; run the migration first");
@@ -189,10 +193,12 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
   const failed = new Map<string, number>();
   let streak = 0;
   let paused = false;
+  let deadline = started + COMPS_DEADLINE_MS;
   /** True when saved. A row Notion rejects costs only that row; an outage ends the saving after one pause. */
   const attempt = async (county: string, what: string, op: () => Promise<void>): Promise<boolean> => {
     let why = "skipped: Notion is not accepting saves";
-    if (streak < GIVE_UP) {
+    if (Date.now() >= deadline) why = "skipped: out of time";
+    else if (streak < GIVE_UP) {
       try {
         await op();
         streak = 0;
@@ -227,6 +233,7 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
 
   let ok = !tooMany && !failed.size;
   streak = 0; // Coverage is always attempted: it is where a failure is recorded.
+  deadline = started + COVERAGE_DEADLINE_MS;
   for (const c of covChanges) {
     if (c.type !== "upsert") continue;
     const row = plainFromCells(c.properties, COVERAGE);
@@ -253,10 +260,13 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
       if (RETIRED.test(row.Notes as string)) row.Status = "SOURCE UNAVAILABLE";
       else ok = false;
     }
+    const old = coverage.get(c.key);
+    const goodToday = !!old && ["OK", "WARN"].includes(old.props.Status as string) && !!old.props.Transactions;
+    // An earlier run today saved this county, so today is still a valid baseline: WARN keeps it, ERROR would erase it.
+    if (bad && goodToday) row.Status = "WARN";
     log(`${county}: ${row.Status}, ${row.Transactions ?? 0} transactions`);
     if (opts.dryRun) continue;
-    const old = coverage.get(c.key);
-    if (old && ["OK", "WARN"].includes(old.props.Status as string) && old.props.Transactions && !bad && !row.Transactions && slot) {
+    if (goodToday && !bad && !row.Transactions && slot) {
       // A rerun the same day that saved nothing for this county: the earlier run's row is still the true one.
       log(`${county}: kept the row from an earlier run today`);
       continue;

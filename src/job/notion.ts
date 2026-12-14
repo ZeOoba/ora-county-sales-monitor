@@ -17,9 +17,9 @@ export interface Store {
   trash(pageId: string): Promise<void>;
 }
 
-/** Status and code only: Notion's `message` can quote row values, and this job's logs are public. */
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Status and code only: Notion's `message` can quote row values, and this job's logs are public. */
 export class NotionError extends Error {
   constructor(
     readonly status: number,
@@ -63,7 +63,7 @@ export class NotionClient implements Store {
         if (res.status === 429 || res.status === 529) {
           retry = true; // refused before any work was done
           const after = Number(res.headers.get("retry-after") ?? NaN);
-          if (Number.isFinite(after)) waitMs = Math.min(after, 120) * 1000;
+          if (Number.isFinite(after)) waitMs = Math.min(after, 60) * 1000;
         } else if (res.status < 500) retry = false;
       } catch {
         err = new NotionError(0, "no_response");
