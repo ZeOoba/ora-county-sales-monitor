@@ -4,7 +4,8 @@
  */
 import worker, { COUNTIES, SEED_VERIFIED, type SyncState } from "../index.js";
 import type { CountyAdapter, PullMeta, SfCache } from "../counties/types.js";
-import { NotionError, type Store } from "./notion.js";
+import { JobError } from "./errors.js";
+import { NotionError, sleep, type Store } from "./notion.js";
 import { COMPS, COVERAGE, plainFromCells, readProps, writeProps, type Cell, type Row, type Schema } from "./values.js";
 
 export interface DataSources {
@@ -20,12 +21,15 @@ export interface RunOptions {
   /** Reviewed override of MAX_TRASH for one run. */
   maxRemovals?: number;
   log?: (line: string) => void;
+  /** How long to wait out a Notion outage before the last try. */
+  pauseMs?: number;
 }
 
 /** More stale rows than this in one run means something is wrong with the grouping, not with the rows. */
 const MAX_TRASH = 50;
-/** After this many saves fail in a row Notion is down: stop, so the run still has time to record Coverage. */
+/** After this many outage errors in a row, wait once; if Notion is still down, stop so Coverage can still be recorded. */
 const GIVE_UP = 5;
+const PAUSE_MS = 60_000;
 const RETIRED = /^Pull failed: .*export unavailable:/;
 
 type Change = { type: "upsert"; key: string; properties: Record<string, Cell> } | { type: "delete"; key: string };
@@ -33,18 +37,32 @@ type Step = { changes: Change[]; hasMore: boolean; nextUserContext?: unknown };
 
 export async function load(store: Store, dataSource: string, schema: Schema, keyProp: string): Promise<Map<string, Loaded>> {
   const out = new Map<string, Loaded>();
-  for (const p of await store.queryAll(dataSource)) {
+  for (const p of await store.queryAll(dataSource, keyProp)) {
     const props = readProps(p.properties, schema);
     const key = props[keyProp] as string;
     if (!key) {
       // The empty row Notion adds when someone clicks "New" is harmless; a row with content but no key is not.
       if (Object.values(props).every((v) => v === null || v === "" || (Array.isArray(v) && !v.length))) continue;
-      throw new Error(`a row in the database has no ${keyProp}`);
+      throw new JobError(`a row in the database has no ${keyProp}`);
     }
-    if (out.has(key)) throw new Error(`duplicate ${keyProp} in the database; resolve it before running`);
+    if (out.has(key)) throw new JobError(`duplicate ${keyProp} in the database; resolve it before running`);
     out.set(key, { id: p.id, props });
   }
   return out;
+}
+
+/** The cache is only a speed-up, so an unreadable one is skipped, never fatal (and never quoted in an error). */
+function parseCache(text: string): SfCache | null {
+  try {
+    const v: unknown = JSON.parse(text);
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
+    const good = Object.values(v).every(
+      (e) => Array.isArray(e) && e.length === 2 && Number.isFinite(e[0]) && typeof e[1] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(e[1]),
+    );
+    return good ? (v as SfCache) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The engine's sync state, derived from what is already saved. */
@@ -54,7 +72,7 @@ export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
   let hamilton: SfCache = {};
   for (const { props: p } of comps) {
     const first = p["First Seen"] as string | null;
-    if (!first) throw new Error("a comps row has no First Seen date");
+    if (!first) throw new JobError("a comps row has no First Seen date");
     seen[p["Comp Key"] as string] = first;
     if (p.County === "Hamilton" && p["SF Source"] === "footprint" && p["Parcel Count"] === 1 && p["Building SF"]) {
       // Dated by First Seen, not Last Synced: Last Synced moves every week, so the entry would never expire.
@@ -63,9 +81,13 @@ export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
   }
   const cached = coverage
     .filter(({ props: p }) => p.County === "Hamilton" && p["SF Cache"])
-    .sort((a, b) => (a.props["Run Date"] as string).localeCompare(b.props["Run Date"] as string))
-    .at(-1);
-  if (cached) hamilton = JSON.parse(cached.props["SF Cache"] as string) as SfCache;
+    .sort((a, b) => String(b.props["Run Date"]).localeCompare(String(a.props["Run Date"])));
+  for (const { props: p } of cached) {
+    const c = parseCache(p["SF Cache"] as string);
+    if (!c) continue;
+    hamilton = c;
+    break;
+  }
   const countyBaseline: Record<string, string> = {};
   for (const { props: p } of coverage) {
     if (!["OK", "WARN"].includes(p.Status as string) || !((p.Transactions as number | null) ?? 0)) continue;
@@ -123,14 +145,14 @@ async function drive(sync: string, start: unknown): Promise<Change[]> {
   } finally {
     console.error = real;
   }
-  throw new Error(`${sync} did not finish`);
+  throw new JobError(`${sync} did not finish`);
 }
 
 export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions) {
   const log = opts.log ?? console.log;
   const comps = await load(store, ds.comps, COMPS, "Comp Key");
   const coverage = await load(store, ds.coverage, COVERAGE, "Coverage Key");
-  if (!comps.size) throw new Error("the comps database is empty; run the migration first");
+  if (!comps.size) throw new JobError("the comps database is empty; run the migration first");
   log(`loaded ${comps.size} comps, ${coverage.size} coverage rows`);
 
   const state = rebuildState([...comps.values()], [...coverage.values()]);
@@ -166,7 +188,8 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
 
   const failed = new Map<string, number>();
   let streak = 0;
-  /** True when saved. Gives up on the rest once Notion has failed GIVE_UP times in a row. */
+  let paused = false;
+  /** True when saved. A row Notion rejects costs only that row; an outage ends the saving after one pause. */
   const attempt = async (county: string, what: string, op: () => Promise<void>): Promise<boolean> => {
     let why = "skipped: Notion is not accepting saves";
     if (streak < GIVE_UP) {
@@ -175,8 +198,13 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
         streak = 0;
         return true;
       } catch (e) {
-        streak++;
         why = e instanceof NotionError ? e.message : "unexpected error";
+        streak = e instanceof NotionError && e.outage ? streak + 1 : 0;
+        if (streak === GIVE_UP && !paused) {
+          paused = true;
+          streak = GIVE_UP - 1; // one more try after the wait
+          await sleep(opts.pauseMs ?? PAUSE_MS);
+        }
       }
     }
     if (!failed.has(county)) log(`${county}: ${what} failed (${why})`);
@@ -228,6 +256,11 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
     log(`${county}: ${row.Status}, ${row.Transactions ?? 0} transactions`);
     if (opts.dryRun) continue;
     const old = coverage.get(c.key);
+    if (old && ["OK", "WARN"].includes(old.props.Status as string) && old.props.Transactions && !bad && !row.Transactions && slot) {
+      // A rerun the same day that saved nothing for this county: the earlier run's row is still the true one.
+      log(`${county}: kept the row from an earlier run today`);
+      continue;
+    }
     const props = writeProps(row, COVERAGE);
     failed.delete(county);
     if (!(await attempt(county, "coverage save", () => (old ? store.update(old.id, props) : store.create(ds.coverage, props))))) ok = false;

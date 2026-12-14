@@ -1,4 +1,6 @@
 /** Minimal Notion REST client. Paced, retries only what is safe to repeat, never surfaces response text. */
+import { JobError } from "./errors.js";
+
 const VERSION = "2026-03-11";
 const MAX_TRIES = 5;
 
@@ -8,13 +10,16 @@ export interface NotionPage {
 }
 /** What the job needs from Notion; the tests supply an in-memory one. */
 export interface Store {
-  queryAll(dataSource: string): Promise<NotionPage[]>;
+  /** Every row, ordered by `sortBy`, which must be unique: ties have no stable order between pages. */
+  queryAll(dataSource: string, sortBy: string): Promise<NotionPage[]>;
   create(dataSource: string, properties: Record<string, unknown>): Promise<void>;
   update(pageId: string, properties: Record<string, unknown>): Promise<void>;
   trash(pageId: string): Promise<void>;
 }
 
 /** Status and code only: Notion's `message` can quote row values, and this job's logs are public. */
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
 export class NotionError extends Error {
   constructor(
     readonly status: number,
@@ -22,9 +27,11 @@ export class NotionError extends Error {
   ) {
     super(`Notion ${status} ${code}`);
   }
+  /** Notion is down or overloaded, as opposed to refusing this one request. */
+  get outage(): boolean {
+    return this.status === 0 || this.status === 429 || this.status >= 500;
+  }
 }
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class NotionClient implements Store {
   private next = 0;
@@ -66,26 +73,26 @@ export class NotionClient implements Store {
     }
   }
 
-  async queryAll(dataSource: string): Promise<NotionPage[]> {
+  async queryAll(dataSource: string, sortBy: string): Promise<NotionPage[]> {
     const out = new Map<string, NotionPage>();
     let cursor: string | undefined;
     for (;;) {
       const r = (await this.call(
         "POST",
         `data_sources/${dataSource}/query`,
-        // Sorted, because Notion promises no stable order between pages otherwise; archived rows still count as saved.
+        // Archived rows still count as saved. (Rows in the trash are never returned.)
         {
           page_size: 100,
-          sorts: [{ timestamp: "created_time", direction: "ascending" }],
+          sorts: [{ property: sortBy, direction: "ascending" }],
           archive_status: "all",
           ...(cursor ? { start_cursor: cursor } : {}),
         },
         true,
       )) as { results: NotionPage[]; has_more: boolean; next_cursor: string | null; request_status?: { type: string } };
-      if (r.request_status?.type === "incomplete") throw new Error("Notion query result is incomplete (10,000-row limit)");
+      if (r.request_status?.type === "incomplete") throw new JobError("Notion query result is incomplete (10,000-row limit)");
       for (const p of r.results) out.set(p.id, p);
       if (!r.has_more) return [...out.values()];
-      if (!r.next_cursor) throw new Error("Notion query result is incomplete (no cursor)");
+      if (!r.next_cursor) throw new JobError("Notion query result is incomplete (no cursor)");
       cursor = r.next_cursor;
     }
   }

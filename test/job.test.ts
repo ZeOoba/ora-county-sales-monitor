@@ -8,6 +8,7 @@ import { COMPS, COVERAGE, readProps, toNotion } from "../src/job/values.js";
 import { NotionClient, NotionError } from "../src/job/notion.js";
 import { runWeekly, rebuildState } from "../src/job/weekly.js";
 import { migrate } from "../src/job/migrate.js";
+import { cli, describe } from "../src/job/cli.js";
 
 const TODAY = new Date().toISOString().slice(0, 10);
 const ago = (n: number) => isoDaysAgo(TODAY, n);
@@ -92,7 +93,7 @@ const start = (...keys: [string, string][]) => {
 const comps = (n: FakeNotion) => n.pages.filter((p) => p.ds === "c" && !p.in_trash).map((p) => readProps(p.properties, COMPS));
 const cov = (n: FakeNotion, county: string) =>
   n.pages.filter((p) => p.ds === "v").map((p) => readProps(p.properties, COVERAGE)).find((p) => p.County === county)!;
-const quiet = { log: () => {} };
+const quiet = { log: () => {}, pauseMs: 0 };
 
 test("SDK values convert to Notion REST values, blanks clear, long text is chunked", () => {
   const out = toNotion({ "Property Address": [["1 MAIN"]], "Sale Price": [["1500000"]], "Building SF": [], Buyer: [[""]],
@@ -312,7 +313,7 @@ test("a Notion outage stops saving after a few failures but Coverage is still at
   let tries = 0;
   n.fail = (_op, body) => "Comp Key" in (body as object) && !!++tries;
   const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
-  assert.equal(tries, 5);
+  assert.equal(tries, 6, "five in a row, one pause, one last try");
   assert.equal(cov(n, "A").Status, "ERROR");
   assert.equal(r.ok, false);
 });
@@ -338,7 +339,11 @@ test("nothing identifying reaches the output: row values, notes or pull errors",
     metaFor.A = { notes: ["PLANTED note"] };
     const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
     n.fail = (op, b) => op === "create" && "Comp Key" in (b as object);
-    await runWeekly(n, DS, { dryRun: false });
+    await runWeekly(n, DS, { dryRun: false, pauseMs: 0 });
+    fresh();
+    const m = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+    m.create = async () => { throw new Error("PLANTED unexpected"); };
+    await runWeekly(m, DS, { dryRun: false, pauseMs: 0 });
   } finally {
     [console.log, console.error, console.warn, console.info] = saved;
     delete metaFor.A;
@@ -377,19 +382,128 @@ test("client: 429 waits and retries; a create is not retried on 500 but an updat
     await cl.update("p", {});
     assert.equal(calls, 2);
     replies = [[200, { results: [{ id: "1", properties: {} }], has_more: true, next_cursor: "n" }], [200, { results: [], has_more: false, request_status: { type: "incomplete" } }]];
-    await assert.rejects(cl.queryAll("c"), /incomplete/);
+    await assert.rejects(cl.queryAll("c", "Comp Key"), /incomplete/);
     const bodies: string[] = [];
     globalThis.fetch = (async (_u: unknown, i: RequestInit) => {
       bodies.push(String(i.body));
       const last = bodies.length > 1;
       return new Response(JSON.stringify({ results: [{ id: "1", properties: {} }], has_more: !last, next_cursor: last ? null : "n" }));
     }) as typeof fetch;
-    assert.equal((await cl.queryAll("c")).length, 1, "a row served on two pages counts once");
-    assert.match(bodies[0], /created_time/);
+    assert.equal((await cl.queryAll("c", "Comp Key")).length, 1, "a row served on two pages counts once");
+    assert.match(bodies[0], /"sorts":\[\{"property":"Comp Key","direction":"ascending"\}\]/);
     assert.match(bodies[0], /"archive_status":"all"/);
     await cl.trash("1");
     assert.equal(bodies.at(-1), '{"in_trash":true}');
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("rows Notion rejects for one county do not stop the next county", async () => {
+  rows.A = Array.from({ length: 8 }, (_, i) => sale({ parcelId: `Q${i}`, saleDate: ago(40 + i) }));
+  rows.B = [sale({ parcelId: "B1" })];
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  const create = n.create.bind(n);
+  n.create = async (ds, p) => {
+    if (JSON.stringify(p).includes('"A|Q')) throw new NotionError(400, "validation_error");
+    return create(ds, p);
+  };
+  const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.B = [];
+  assert.equal(cov(n, "A").Status, "ERROR");
+  assert.equal(cov(n, "B").Status, "OK");
+  assert.equal(comps(n).filter((p) => p.County === "B").length, 1);
+  assert.equal(r.ok, false);
+});
+
+test("a short Notion outage is waited out, not treated as the end of the run", async () => {
+  rows.A = Array.from({ length: 9 }, (_, i) => sale({ parcelId: `Q${i}`, saleDate: ago(40 + i) }));
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  let left = 5;
+  n.fail = (_op, body) => "Comp Key" in (body as object) && left-- > 0;
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  assert.equal(comps(n).length, 5, "the 4 sales after the pause were saved");
+});
+
+test("a damaged footprint cache falls back to the next newest, then to saved footprints", async () => {
+  rows.A = [sale({})];
+  const row = (id: string, date: string, cache: string) => ({ id, ds: "v", properties: response(toNotion({
+    "Coverage Key": [[`Hamilton|OH|${date}`]], County: [["Hamilton"]], Status: [["OK"]], "SF Cache": [[cache]],
+    "Run Date": [["‣", [["d", { type: "date", start_date: date }]]]] } as never, COVERAGE)) });
+  const old = { H1: [111, "2026-11-14"] }, newer = { H1: [222, "2026-11-21"] };
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  n.pages.push(row("h2", ago(14), JSON.stringify(newer)), row("h1", ago(21), JSON.stringify(old)));
+  await runWeekly(n, DS, { dryRun: true, ...quiet });
+  assert.deepEqual(ctxSeen.Hamilton, newer);
+  for (const bad of ["PLANTED-0570", "null", "[]", '{"H1":5}', '{"H1":["x","2026-01-01"]}', '{"H1":[1,"soon"]}']) {
+    fresh();
+    const m = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+    m.pages.push(row("h3", ago(7), bad), row("h1", ago(21), JSON.stringify(old)));
+    await runWeekly(m, DS, { dryRun: true, ...quiet });
+    assert.deepEqual(ctxSeen.Hamilton, old, bad);
+  }
+});
+
+test("both syncs see one pull: a second pull with the same row count cannot change Coverage", async () => {
+  rows.A = [sale({})];
+  rows.B = [sale({ parcelId: "B1", price: 1_000_000 })];
+  let pulls = 0;
+  onPull.B = () => { pulls++; };
+  metaFor.B = { skipComps: false };
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  // Step past the engine's own 15-minute memo after every Hamilton pull, so only the job's sharing can hold.
+  onPull.Hamilton = fresh;
+  await runWeekly(n, DS, { dryRun: true, ...quiet });
+  delete onPull.B; delete onPull.Hamilton; delete metaFor.B;
+  rows.B = [];
+  assert.equal(pulls, 1);
+});
+
+test("a same-day rerun whose pull fails leaves that day's good Coverage row alone, and still fails the run", async () => {
+  rows.A = [sale({})];
+  rows.B = [sale({ parcelId: "B1" })];
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.B = new Error("HTTP 500");
+  fresh();
+  const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.B = [];
+  assert.equal(cov(n, "B").Status, "OK");
+  assert.equal(cov(n, "B").Transactions, 1);
+  assert.equal(r.ok, false);
+});
+
+test("command line: gates, exit result, and only our own messages are printable", async () => {
+  const env = { NOTION_COMPS_DS: "c", NOTION_COVERAGE_DS: "v", NOTION_OLD_COMPS_DS: "oldc", NOTION_OLD_COVERAGE_DS: "oldv" };
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  rows.A = [sale({})];
+  await assert.rejects(cli("weekly", env, n, quiet), /MIGRATION_VERIFIED/);
+  await assert.rejects(cli("migrate", { ...env, MIGRATION_VERIFIED: "true" }, n, quiet), /already verified/);
+  await assert.rejects(cli("weekly", { ...env, MIGRATION_VERIFIED: "true", MAX_REMOVALS: "-1" }, n, quiet), /whole number/);
+  await assert.rejects(cli("nope", env, n, quiet), /usage/);
+  await assert.rejects(cli("dry-run", { ...env, NOTION_COMPS_DS: " " }, n, quiet), /NOTION_COMPS_DS is not set/);
+  assert.deepEqual(n.log, []);
+  assert.equal(await cli("weekly", { ...env, MIGRATION_VERIFIED: "true" }, n, quiet), true);
+
+  const m = start();
+  m.pages.push({ id: "w1", ds: "oldc", properties: seed("A|P1|2026-01-01|5", "2026-10-02") });
+  assert.equal(await cli("migrate-check", env, m, quiet), false, "a missing row fails the check");
+  assert.equal(await cli("migrate", env, m, quiet), true);
+  assert.equal(await cli("migrate-check", env, m, quiet), true);
+  const t = m.pages.find((p) => p.ds === "c")!;
+  t.properties = { ...t.properties, Buyer: { type: "rich_text", rich_text: [{ plain_text: "WRONG" }] } };
+  assert.equal(await cli("migrate-check", env, m, quiet), false, "a different row fails the check");
+
+  assert.equal(describe(new SyntaxError("PLANTED is not valid JSON")), "unexpected error");
+  assert.equal(describe(new NotionError(404, "object_not_found")), "Notion 404 object_not_found");
+});
+
+test("a sale the engine could not turn into a row marks the county ERROR, not OK", async () => {
+  rows.A = [sale({})];
+  rows.B = [sale({ parcelId: "B1" }), sale({ parcelId: "B2", saleDate: "09/25/2026" })];
+  const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+  const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
+  rows.B = [];
+  assert.equal(cov(n, "B").Status, "ERROR");
+  assert.equal(r.ok, false);
 });
