@@ -2,6 +2,8 @@
 
 This worker is a hosted version of the `county-sales-monitor` skill (v0.5), covering the pull, filter and format stages for the Tier A counties: Franklin OH, Baltimore Co MD, Polk IA, Cook IL and the six Indianapolis-cluster counties (Marion, Hamilton, Boone, Hendricks, Johnson, Hancock IN). It runs on Notion's infrastructure on a weekly schedule, with no dependency on the Desktop app or the scheduler fleets.
 
+> **Status 2026-12-14:** Notion Workers need a Business plan, so the hosted Worker is stopped (last run 2026-11-29). The same engine now runs as a weekly GitHub Actions job that writes two ordinary Notion databases: `src/job/`, `.github/workflows/weekly.yml`, design in [`docs/plans/2026-12-14-github-weekly-job.md`](docs/plans/2026-12-14-github-weekly-job.md). Polk IA is `SOURCE UNAVAILABLE`: the county retired its export.
+
 ## What it does
 
 The worker defines two syncs, and each writes to its own Notion-managed database.
