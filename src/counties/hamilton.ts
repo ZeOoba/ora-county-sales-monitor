@@ -142,8 +142,8 @@ export function sumFootprints(features: { attributes: Record<string, unknown> }[
   return n === 0 ? null : Math.round(total);
 }
 
-/** Wall-clock budget for the whole footprint join; a Worker execute dies with a 504 near a minute. */
-const JOIN_BUDGET_MS = 28_000;
+/** Wall-clock budget for the whole footprint join; a Worker execute dies with a 504 near a minute. The GitHub job has no such limit and raises it. */
+const JOIN_BUDGET_MS = Number(process.env.FOOTPRINT_BUDGET_MS) || 28_000;
 /** A cached footprint SF is re-resolved after this many days (a new addition changes the footprint). */
 export const SF_CACHE_DAYS = 180;
 
