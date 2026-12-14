@@ -38,12 +38,24 @@ const NONARMS_QUALITY = [
 ];
 const EXEMPT_QUALITY = /^government or exempt/i;
 
+/**
+ * Since 2026-11-29 both export URLs redirect to the county's landing page with HTTP 200 (the old assessor host was
+ * retired; the replacement site is behind a bot check). Say so, rather than parsing HTML into "schema drift".
+ */
+async function getExport(label: string, url: string, wait: () => Promise<void>): Promise<Record<string, string>[]> {
+  const text = await getText(url, wait, "latin1", 120_000);
+  if (/^\s*<(!doctype|html)/i.test(text)) {
+    throw new Error(`Polk ${label} export unavailable: the county URL returned a web page, not CSV — ${url}`);
+  }
+  return parseCsv(text);
+}
+
 export const polk: CountyAdapter = {
   county: "Polk",
   state: "IA",
   market: "Des Moines IA",
   async pull(windowStart, wait) {
-    const sales = parseCsv(await getText(SALES, wait, "latin1", 120_000));
+    const sales = await getExport("sales", SALES, wait);
     if (!sales.length || !("sale_date" in sales[0]) || !("gps" in sales[0])) {
       throw new Error("Polk sales CSV schema drift: expected sale_date / gps columns");
     }
@@ -62,7 +74,7 @@ export const polk: CountyAdapter = {
     const needInventory = kept.some((s) => str(s.gps).includes(","));
     const inv = new Map<string, { sf: number | null; total: number | null }>();
     if (needInventory) {
-      for (const r of parseCsv(await getText(INVENTORY, wait, "latin1", 120_000))) {
+      for (const r of await getExport("inventory", INVENTORY, wait)) {
         inv.set(str(r.gp), { sf: num(r.gross_area), total: num(r.total_full) });
       }
       if (inv.size < 1000) throw new Error(`Polk inventory CSV looks truncated (${inv.size} rows)`);
