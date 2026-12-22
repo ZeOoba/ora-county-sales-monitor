@@ -297,11 +297,13 @@ export function countyBaselineOf(st: SyncState, county: string): string | null {
  * Hancock IN (1, WARN), Marion IN (11). Hamilton: the 11-14 Coverage row is ERROR (its own pull failed) but the
  * comps sync wrote 194 keys that day, not page-aligned, against 193 transactions on the 11-15 Coverage rerun, so
  * its comps cycle completed. Inert once `baselineSeeded` is set.
+ *
+ * Polk was removed 2026-12-22 when its source changed: a reviewed date here outranks Coverage, and the old one would
+ * flag the new source's whole backlog LATE-POSTED. Its baseline is now its first run on the new source (`sourceSince`).
  */
 export const SEED_VERIFIED: Record<string, string> = {
   "Baltimore County": "2026-10-02",
   Franklin: "2026-10-02",
-  Polk: "2026-10-02",
   Cook: "2026-11-14",
   Hamilton: "2026-11-14",
   "Boone IN": "2026-11-14",

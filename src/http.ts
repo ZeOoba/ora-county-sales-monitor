@@ -30,7 +30,9 @@ export async function arcgisQuery(
       resultOffset: String(offset),
       ...params,
     });
-    const body = JSON.parse(await getText(`${layerUrl}/query?${qs}`, wait)) as {
+    const text = await getText(`${layerUrl}/query?${qs}`, wait);
+    if (/^\s*</.test(text)) throw new Error(`got a web page, not data (source moved or retired?) — ${layerUrl}`);
+    const body = JSON.parse(text) as {
       error?: { message?: string };
       features?: { attributes: Record<string, unknown> }[];
       exceededTransferLimit?: boolean;

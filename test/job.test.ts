@@ -64,11 +64,13 @@ const rows: Record<string, ParcelSale[] | Error> = {};
 const onPull: Record<string, () => void> = {};
 const metaFor: Record<string, object> = {};
 const ctxSeen: Record<string, unknown> = {};
+const pricedSeen: Record<string, string[] | undefined> = {};
 const adapter = (county: string, deedGroups = false): CountyAdapter => ({
   county, state: "OH", market: "Columbus OH", deedGroups,
   async pull(_w, _wait, ctx) {
     const r = rows[county] ?? [];
     ctxSeen[county] = ctx?.sfCache;
+    pricedSeen[county] = ctx?.pricedSources;
     onPull[county]?.();
     if (r instanceof Error) throw r;
     return { rows: r, meta: { rawCount: r.length, maxSaleDate: TODAY, notes: ["note"], warn: false, ...metaFor[county] } };
@@ -156,13 +158,14 @@ test("a failed save leaves stale rows alone, marks the county ERROR and fails th
   assert.equal(r.ok, false);
 });
 
-test("one county's failed pull does not stop the others; a retired source does not fail the run", async () => {
+test("one county's failed pull does not stop the others, and a dead source fails the run", async () => {
   rows.A = [sale({})];
-  rows.B = new Error("Polk sales export unavailable: the county URL returned a web page, not CSV");
+  rows.B = new Error("Polk deed source failed: got a web page, not data (source moved or retired?)");
   const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
   const r = await runWeekly(n, DS, { dryRun: false, ...quiet });
-  assert.equal(cov(n, "B").Status, "SOURCE UNAVAILABLE");
-  assert.equal(r.ok, true);
+  assert.equal(cov(n, "B").Status, "ERROR");
+  assert.match(cov(n, "B").Notes as string, /source moved or retired/);
+  assert.equal(r.ok, false);
   rows.B = new Error("HTTP 500");
   const n2 = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
   const r2 = await runWeekly(n2, DS, { dryRun: false, ...quiet });
@@ -628,4 +631,42 @@ test("same-day reruns: a good one updates the row, a repeated failure stays ERRO
     assert.equal(cov(m, "A").Status, "ERROR");
     fresh();
   }
+});
+
+test("a county on a new source: its backlog is not LATE-POSTED, and later rows are judged from the first run", async () => {
+  const b = COUNTIES.find((c) => c.county === "B")!;
+  const reviewed = SEED_VERIFIED.B;
+  const oldRun = { id: "o", props: { County: "B", "Run Date": ago(40), Status: "OK", Transactions: 5 } };
+  const newRun = { id: "n", props: { County: "B", "Run Date": ago(3), Status: "OK", Transactions: 5 } };
+  try {
+    delete SEED_VERIFIED.B;
+    assert.equal(rebuildState([], [oldRun]).countyBaseline!.B, ago(40));
+    b.sourceSince = ago(10);
+    assert.equal(rebuildState([], [oldRun]).countyBaseline!.B, undefined);
+    assert.equal(rebuildState([], [oldRun, newRun]).countyBaseline!.B, ago(3));
+    rows.B = [sale({ price: null, saleDate: ago(90) })];
+    const n = start([`A|P1|${ago(90)}|1000000`, ago(70)]);
+    await runWeekly(n, DS, { dryRun: false, ...quiet });
+    const row = comps(n).find((p) => p.County === "B")!;
+    assert.equal(row["Sale Price"], null);
+    assert.ok(!(row.Flags as string[]).includes("LATE-POSTED"));
+  } finally {
+    SEED_VERIFIED.B = reviewed;
+    delete b.sourceSince;
+    rows.B = [];
+  }
+});
+
+test("each pull is told which of its own county's comps are already saved with a price", async () => {
+  const n = start();
+  const page = (key: string, price: string, source: string) =>
+    response(toNotion({ "Property Address": [["old"]], "Comp Key": [[key]], County: [[key.split("|")[0]]], "Sale Price": price ? [[price]] : [], Source: [[source]],
+      "First Seen": [["‣", [["d", { type: "date", start_date: ago(70) }]]]] } as never, COMPS));
+  const add = (id: string, props: Record<string, unknown>) => n.pages.push({ id, ds: "c", properties: props });
+  add("p1", page(`A|P1|${ago(90)}|5`, "5", "deed one"));
+  add("p2", page(`A|P2|${ago(90)}|null`, "", "deed two"));
+  add("p3", page(`B|P3|${ago(90)}|5`, "5", "deed three"));
+  await runWeekly(n, DS, { dryRun: true, ...quiet });
+  assert.deepEqual(pricedSeen.A, ["deed one"]);
+  assert.deepEqual(pricedSeen.B, ["deed three"]);
 });

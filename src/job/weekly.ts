@@ -33,7 +33,6 @@ const PAUSE_MS = 60_000;
 /** Minutes into the run after which no new comps save, then no new Coverage save, is started: GitHub kills it at 60. */
 const COMPS_DEADLINE_MS = 35 * 60_000;
 const COVERAGE_DEADLINE_MS = 50 * 60_000;
-const RETIRED = /^Pull failed: .*export unavailable:/;
 
 type Change = { type: "upsert"; key: string; properties: Record<string, Cell> } | { type: "delete"; key: string };
 type Step = { changes: Change[]; hasMore: boolean; nextUserContext?: unknown };
@@ -95,6 +94,8 @@ export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
   for (const { props: p } of coverage) {
     if (!["OK", "WARN"].includes(p.Status as string) || !((p.Transactions as number | null) ?? 0)) continue;
     const [county, date] = [p.County as string, p["Run Date"] as string];
+    // A county that moved to a new source starts a new backlog: runs on the old source are not its baseline.
+    if (date < (COUNTIES.find((c) => c.county === county)?.sourceSince ?? "")) continue;
     if (!countyBaseline[county] || date < countyBaseline[county]) countyBaseline[county] = date;
   }
   return {
@@ -110,13 +111,16 @@ export function rebuildState(comps: Loaded[], coverage: Loaded[]): SyncState {
  * One pull per county per run, shared by both syncs: without this the Coverage sync pulls a failed (or expired)
  * county again and can record OK for a county whose comps were never saved.
  */
-async function withSharedPulls<T>(run: (outcome: Map<string, PullMeta>) => Promise<T>): Promise<T> {
+async function withSharedPulls<T>(comps: Loaded[], run: (outcome: Map<string, PullMeta>) => Promise<T>): Promise<T> {
   const originals = COUNTIES.map((c) => c.pull);
   const outcome = new Map<string, PullMeta>();
   COUNTIES.forEach((c, i) => {
     let once: ReturnType<CountyAdapter["pull"]> | undefined;
     c.pull = (windowStart, wait, ctx) => {
-      once ??= originals[i].call(c, windowStart, wait, ctx).then((r) => {
+      const pricedSources = comps
+        .filter(({ props: p }) => p.County === c.county && p["Sale Price"] !== null)
+        .map(({ props: p }) => p.Source as string);
+      once ??= originals[i].call(c, windowStart, wait, { ...ctx, pricedSources }).then((r) => {
         outcome.set(c.county, r.meta);
         return r;
       });
@@ -161,7 +165,7 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
 
   const state = rebuildState([...comps.values()], [...coverage.values()]);
   const sf = state.sf;
-  const { compChanges, covChanges, outcome } = await withSharedPulls(async (outcome) => ({
+  const { compChanges, covChanges, outcome } = await withSharedPulls([...comps.values()], async (outcome) => ({
     compChanges: await drive("countySalesSync", state),
     covChanges: await drive("countySalesCoverageSync", sf ? { sf } : undefined),
     outcome,
@@ -256,10 +260,7 @@ export async function runWeekly(store: Store, ds: DataSources, opts: RunOptions)
       row.Notes = `Degraded pull: no comps saved this run. ${row.Notes}`;
     } else if (slot && meta && row.Status !== "ERROR" && slot.emitted !== row.Transactions) {
       error("Not every sale reached the save step.");
-    } else if (row.Status === "ERROR") {
-      if (RETIRED.test(row.Notes as string)) row.Status = "SOURCE UNAVAILABLE";
-      else ok = false;
-    }
+    } else if (row.Status === "ERROR") ok = false; // Any dead source fails the run: a county is never quietly skipped.
     const old = coverage.get(c.key);
     const goodToday = !!old && ["OK", "WARN"].includes(old.props.Status as string) && !!old.props.Transactions;
     // An earlier run today saved this county, so today is still a valid baseline: WARN keeps it, ERROR would erase it.

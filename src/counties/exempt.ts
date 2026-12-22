@@ -3,8 +3,8 @@ import type { ParcelSale } from "../rules.js";
 /**
  * Government / public-institution owner test for counties whose parcel layer carries no exempt-class
  * field (Franklin OH: no EXCLASS analogue; EXPLUC is empty and TOTVALUEEXP reflects partial exemptions).
- * county-sales-monitor skill step 3 drops government/exempt parties; Baltimore (EXCLASS) and Polk (DOR
- * quality) do it from county fields, so for Franklin the only signal is the current owner's name.
+ * county-sales-monitor skill step 3 drops government/exempt parties; Baltimore (EXCLASS) does it
+ * from a county field, Polk from its class field plus this test, so for Franklin the only signal is the current owner's name.
  *
  * Scope ratified 2026-10-15: government and PUBLIC institutions (state, city, county, authorities, public
  * colleges and schools). Churches, other nonprofits and private colleges are deliberately NOT matched.

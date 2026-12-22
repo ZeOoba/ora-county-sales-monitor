@@ -56,15 +56,15 @@ export interface ParcelSale {
   useCode: string;
   useDescription: string;
   validityCode: string; // raw county validity / conveyance code, "" if none
-  /** County-published validity code says non-arm's-length (Polk DOR quality, etc.). */
+  /** County-published validity code says non-arm's-length (Cook, Indiana). */
   nonArmsSignal?: boolean;
   instrument: string; // raw, "" if none
-  /** Pre-resolved multi-parcel group (Polk gps). When set, adapter has already rolled up. */
+  /** Pre-resolved multi-parcel group (Polk book and page). When set, adapter has already rolled up. */
   memberParcels?: string[];
   memberSfComplete?: boolean;
   sfSource: SfSource;
   source: string;
-  /** County-side entry date where published (Polk initial_entry_date). */
+  /** County-side entry date where published (Indiana filing date). */
   entryDate?: string;
   /** Deed number where the county publishes it (Franklin ConveyNumber). Groups a multi-parcel deed for real. */
   conveyNumber?: string;
@@ -128,7 +128,7 @@ export function isoDaysAgo(today: string, days: number): string {
 
 /**
  * Roll parcel-level rows into transactions (skill step 6).
- * Adapters that publish an instrument group (Polk gps) pass memberParcels and are left alone.
+ * Adapters that publish an instrument group (Polk) pass memberParcels and are left alone.
  * Otherwise group on (sale date, price, buyer) — only for real-priced sales — and flag INFERRED.
  */
 export function rollUp(rows: ParcelSale[]): Transaction[] {

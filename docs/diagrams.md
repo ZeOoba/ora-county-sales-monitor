@@ -101,17 +101,15 @@ Source: [`03_cycle_state_and_failures.mmd`](03_cycle_state_and_failures.mmd). Th
 ```mermaid
 flowchart TB
     P{"County pull"}:::gate
-    P -->|"source retired"| UNAV["SOURCE UNAVAILABLE<br/>run can still pass"]:::ext
     P -->|degraded| SKIP["WARN<br/>no comps saved"]:::gate
     P -->|complete| SAVE{"All rows saved, removals<br/>within the limit?"}:::gate
-    P -->|failed| ERR["ERROR<br/>run fails"]:::stop
+    P -->|"failed, or source dead"| ERR["ERROR<br/>run fails"]:::stop
     SAVE -->|no| ERR
     SAVE -->|yes| NOTE{"Adapter raised<br/>a warning?"}:::gate
     NOTE -->|yes| WARN["WARN<br/>comps saved"]:::gate
     NOTE -->|no| OK["OK"]:::store
 
     classDef store fill:#1a7f64,stroke:#2ea98a,color:#ffffff
-    classDef ext fill:#57606a,stroke:#8b949e,color:#ffffff
     classDef gate fill:#9a5b00,stroke:#d29922,color:#ffffff
     classDef stop fill:#b62324,stroke:#f85149,color:#ffffff
 ```
