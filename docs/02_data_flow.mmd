@@ -1,41 +1,19 @@
-%% Data flow per county to comps row. IsValid is never read; Franklin/Baltimore publish no grantor.
-flowchart TD
-  W["windowStart = today - 365d (rules.ts:17)"] --> FP
-  W --> BP
-  W --> PP
-  subgraph F["Franklin (deedGroups=true)"]
-    FP["arcgisQuery CLASSCD like 3% and SALEDATE>=window<br/>last sale only (G7); page 2000"]
-    FT["loadFranklinTransfers: newest Tax Accounting folder, zip tail, Range-fetch Transfer*.txt, keep wanted parcels"]
-    FE["enrichFranklin: match parcel+date+price<br/>adds ConveyNumber, ParcelCount, Instrument<br/>Seller = INFERRED prior owner"]
-    FS["skipComps=true + WARN"]
-    FP --> FT --> FE
-    FT -.error.-> FS
-    FE -.unmatched over max 2 or 10pct, or badLines over 0.5pct.-> FS
-  end
-  subgraph B["Baltimore Co"]
-    BP["arcgisQuery MdProperty BACO, 5 CIUSE codes, TRADATE>=window"]
-    BX["drop EXCLASS exempt"]
-    BJ["owner join by TAXPIN batches of 100; warn if match under 90pct"]
-    BP --> BX --> BJ
-  end
-  subgraph P["Polk IA"]
-    PP["sales CSV, schema-drift check, occupancy filter"]
-    PX["drop DOR Government or Exempt"]
-    PI["inventory CSV if any gps multi; sum SF; incomplete means SF unknown"]
-    PP --> PX --> PI
-  end
-  FE --> PS
-  BJ --> PS
-  PI --> PS
-  PS["ParcelSale[] normalized (seller 'not published' where absent)"]
-  PS --> RU["rollUp: group by deed number else (date,price,buyer); short-bucket fail-closed"]
-  RU --> CL["classify: SF cap 150k drop; NONARMS; RATIO-REVIEW if ratio-only; CONTRACT-SALE; ORA-AFFILIATED; SF flags; psf only if clean"]
-  CL --> KEY["transactionKey County|Parcel(+n)|Date|Price"]
-  CL -.dropped multi-parcel group.-> PR
-  KEY --> PR["planRegroup (deed counties): stale keys vs seen; delete rides with anchor upsert; carry First Seen"]
-  PR --> UP["compUpsert: First Seen from seen/carry/today; LATE-POSTED if over 30d after baseline"]
-  UP --> DB1[("Comps DB")]
-  CL --> MB["medianBasis: psf rows minus RATIO-REVIEW"]
-  MB --> COV["coverageUpsert: status, counts, median, newest sale/entry"]
-  COV --> DB2[("Coverage DB")]
-  TC["TIER_C static rows: Warren, Johnson, Platte, Kent"] --> DB2
+%% diagram-verified: 2026-12-22
+flowchart TB
+    PULL["Adapter pull<br/>trailing 365 days"]:::code --> ROLL["rollUp<br/>parcels into one sale"]:::code
+    PULL -.->|"government or exempt,<br/>where screened"| OUT1["Excluded"]:::stop
+    ROLL --> CAP{"150,000 SF<br/>or more?"}:::gate
+    CAP -->|yes| OUT2["Out of scope"]:::stop
+    CAP -->|"no, or SF unknown"| CLS["classify<br/>set flags"]:::code
+    CLS --> CLEAN{"Price and SF real,<br/>no blocking flag?"}:::gate
+    CLEAN -->|yes| PSF["Compute price per SF"]:::code
+    CLEAN -->|no| BLANK["Leave price per SF blank"]:::code
+    PSF --> COMPS[("Comps<br/>saved by upsert key")]:::store
+    BLANK --> COMPS
+    PSF -->|"except RATIO-REVIEW"| MED["County median"]:::code
+    MED --> COV[("Coverage")]:::store
+
+    classDef code fill:#1f5fa8,stroke:#388bfd,color:#ffffff
+    classDef store fill:#1a7f64,stroke:#2ea98a,color:#ffffff
+    classDef gate fill:#9a5b00,stroke:#d29922,color:#ffffff
+    classDef stop fill:#b62324,stroke:#f85149,color:#ffffff

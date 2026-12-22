@@ -1,0 +1,28 @@
+%% diagram-verified: 2026-12-22
+sequenceDiagram
+    autonumber
+    participant GH as GitHub Actions
+    participant J as weekly.ts
+    participant E as Sync engine
+    participant C as County sources
+    participant N as Notion
+
+    GH->>J: mode weekly or dry-run
+    J->>N: read every comps and coverage row
+    J->>J: rebuild first-seen dates, baselines, SF cache
+    J->>E: run comps sync, then coverage sync
+    loop each county, pulled once
+        E->>C: request the trailing 365 days
+        C-->>E: sales, or an error
+    end
+    E-->>J: planned saves and removals
+    alt dry-run
+        J-->>GH: print the plan, write nothing
+    else weekly
+        loop each county
+            J->>N: save every sale
+            J->>N: remove regrouped rows if every save worked
+        end
+        J->>N: save coverage rows
+        J-->>GH: exit 0, or exit 1 on failure
+    end

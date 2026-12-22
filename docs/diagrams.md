@@ -1,122 +1,118 @@
 # Diagrams
 
-Derived from the code at the commit that introduced them; the `.mmd` files in this directory are the sources. Line references point into `src/`. If code and diagram disagree, the code wins: fix the diagram.
+The `.mmd` files in this folder are the sources, and the blocks below are copies. If the code and a diagram disagree, the code wins: fix the diagram in both places and update its `diagram-verified` date.
+
+**Colour key:** purple trigger · blue code in this repo · green data or good result · grey external · amber check or warning · red dropped or failed.
+
+- [1. Architecture](#1-architecture)
+- [2. Weekly run](#2-weekly-run)
+- [3. From county record to comp](#3-from-county-record-to-comp)
+- [4. Statuses and failures](#4-statuses-and-failures)
 
 ## 1. Architecture
 
-```mermaid
-%% Architecture - ora-county-sales-monitor (derived from code; no prior diagram existed)
-flowchart LR
-  subgraph SRC["Public county sources (no auth, no retries)"]
-    FGIS["Franklin OH ArcGIS Parcel_Features/0<br/>franklin.ts:19"]
-    FAUD["Franklin Auditor Tab-Delimited.zip (~121MB)<br/>Range reads: tail + Transfer*.txt<br/>transferFetch.ts"]
-    BST["MD MdProperty MapServer/0<br/>baltimore.ts:15"]
-    BCO["bcgis Property/MapServer/1 owner join<br/>baltimore.ts:16"]
-    PSL["Polk assessor sales CSV<br/>polk.ts:15"]
-    PIN["Polk inventory CSV (only if multi-parcel)<br/>polk.ts:16"]
-  end
-  subgraph WRK["Notion Worker runtime (src/index.ts)"]
-    HTTP["http.ts getText / arcgisQuery / parseCsv"]
-    PACE["pacer countyGis 4 req/s<br/>index.ts:115"]
-    ADP["CountyAdapter.pull x3<br/>counties/*.ts"]
-    MEMO["pullMemo in-process 15 min<br/>index.ts:235"]
-    RULES["rules.ts rollUp + classify + key"]
-    S1["countySalesSync 7d incremental<br/>index.ts:354"]
-    S2["countySalesCoverageSync 7d incremental<br/>index.ts:451"]
-    ST[("Sync state: seen / carry / cycle")]
-  end
-  subgraph NTN["Notion managed DBs"]
-    DB1[("County Sales Comps (Worker)<br/>key County|Parcel|Date|Price")]
-    DB2[("County Sales Coverage (Worker)<br/>key County|State|RunDate")]
-  end
-  EXT["Monthly digest task + KB comps<br/>OUTSIDE this repo"]
-  FGIS --> HTTP
-  FAUD --> HTTP
-  BST --> HTTP
-  BCO --> HTTP
-  PSL --> HTTP
-  PIN --> HTTP
-  HTTP --> PACE --> ADP --> MEMO --> RULES
-  RULES --> S1
-  RULES --> S2
-  S1 <--> ST
-  S1 --> DB1
-  S2 --> DB2
-  DB1 -.read.-> EXT
-  DB2 -.read.-> EXT
-```
-
-## 2. Data flow (county pull to comps row)
+Source: [`01_architecture.mmd`](01_architecture.mmd). The job supplies state and does the writing; the engine decides what each row says.
 
 ```mermaid
-%% Data flow per county to comps row. IsValid is never read; Franklin/Baltimore publish no grantor.
-flowchart TD
-  W["windowStart = today - 365d (rules.ts:17)"] --> FP
-  W --> BP
-  W --> PP
-  subgraph F["Franklin (deedGroups=true)"]
-    FP["arcgisQuery CLASSCD like 3% and SALEDATE>=window<br/>last sale only (G7); page 2000"]
-    FT["loadFranklinTransfers: newest Tax Accounting folder, zip tail, Range-fetch Transfer*.txt, keep wanted parcels"]
-    FE["enrichFranklin: match parcel+date+price<br/>adds ConveyNumber, ParcelCount, Instrument<br/>Seller = INFERRED prior owner"]
-    FS["skipComps=true + WARN"]
-    FP --> FT --> FE
-    FT -.error.-> FS
-    FE -.unmatched over max 2 or 10pct, or badLines over 0.5pct.-> FS
-  end
-  subgraph B["Baltimore Co"]
-    BP["arcgisQuery MdProperty BACO, 5 CIUSE codes, TRADATE>=window"]
-    BX["drop EXCLASS exempt"]
-    BJ["owner join by TAXPIN batches of 100; warn if match under 90pct"]
-    BP --> BX --> BJ
-  end
-  subgraph P["Polk IA"]
-    PP["sales CSV, schema-drift check, occupancy filter"]
-    PX["drop DOR Government or Exempt"]
-    PI["inventory CSV if any gps multi; sum SF; incomplete means SF unknown"]
-    PP --> PX --> PI
-  end
-  FE --> PS
-  BJ --> PS
-  PI --> PS
-  PS["ParcelSale[] normalized (seller 'not published' where absent)"]
-  PS --> RU["rollUp: group by deed number else (date,price,buyer); short-bucket fail-closed"]
-  RU --> CL["classify: SF cap 150k drop; NONARMS; RATIO-REVIEW if ratio-only; CONTRACT-SALE; ORA-AFFILIATED; SF flags; psf only if clean"]
-  CL --> KEY["transactionKey County|Parcel(+n)|Date|Price"]
-  CL -.dropped multi-parcel group.-> PR
-  KEY --> PR["planRegroup (deed counties): stale keys vs seen; delete rides with anchor upsert; carry First Seen"]
-  PR --> UP["compUpsert: First Seen from seen/carry/today; LATE-POSTED if over 30d after baseline"]
-  UP --> DB1[("Comps DB")]
-  CL --> MB["medianBasis: psf rows minus RATIO-REVIEW"]
-  MB --> COV["coverageUpsert: status, counts, median, newest sale/entry"]
-  COV --> DB2[("Coverage DB")]
-  TC["TIER_C static rows: Warren, Johnson, Platte, Kent"] --> DB2
-```
+flowchart TB
+    T(["GitHub Actions<br/>Mondays, or by hand"]):::actor --> RUN["src/job/weekly.ts<br/>load, drive, save"]:::code
+    RUN -->|"runs both syncs"| IDX["src/index.ts<br/>sync engine"]:::code
+    RUN -->|"reads and saves"| NC["src/job/notion.ts<br/>Notion client"]:::code
+    IDX --> RULES["src/rules.ts<br/>grouping and flags"]:::code
+    IDX --> ADP["src/counties/<br/>source adapters"]:::code
+    ADP --> SRC["Public county<br/>sources"]:::ext
+    NC <--> COMPS[("Comps<br/>row per sale")]:::store
+    NC <--> COV[("Coverage<br/>row per county")]:::store
+    COMPS -.-> DIG["Readers outside<br/>this repo"]:::ext
+    COV -.-> DIG
 
-## 3. Cycle state and failure paths
+    classDef actor fill:#6e40c9,stroke:#8957e5,color:#ffffff
+    classDef code fill:#1f5fa8,stroke:#388bfd,color:#ffffff
+    classDef store fill:#1a7f64,stroke:#2ea98a,color:#ffffff
+    classDef ext fill:#57606a,stroke:#8b949e,color:#ffffff
+```
+<!-- diagram-verified: 2026-12-22 -->
+
+## 2. Weekly run
+
+Source: [`04_weekly_run.mmd`](04_weekly_run.mmd). Nothing is saved until every county has been pulled.
 
 ```mermaid
-%% Scheduling, execute-chain state machine and failure paths (index.ts:354-487)
-flowchart TD
-  T["Schedule tick every 7d - two independent syncs"] --> C1["countySalesSync execute chain"]
-  T --> C2["countySalesCoverageSync execute chain"]
-  C1 --> P1{"countyIdx < 3 ?"}
-  P1 -- yes --> PULL["processCounty (memo hit only if same process within 15 min)"]
-  PULL -- throws --> LOG["console.error only; county skipped; NO row written; retry = next 7d tick"]
-  PULL -- skipComps --> LOG2["emit nothing for county (Franklin degraded)"]
-  PULL -- ok --> PLAN["page 0 and deedGroups: planRegroup, stash pending deletes in cycle state"]
-  PLAN --> EMIT["emit slice of 100 upserts; deletes ride with anchor upsert"]
-  EMIT -- more pages --> P1
-  EMIT -- done --> P1
-  LOG --> P1
-  LOG2 --> P1
-  P1 -- no --> CLOSE["prune seen/carry to window - 30d; baselineDate set once; hasMore=false"]
-  C2 --> P2{"idx < 3 ?"}
-  P2 -- yes --> CPULL["processCounty again (usually a SECOND full pull; separate execution)"]
-  CPULL -- ok --> COK["row OK or WARN"]
-  CPULL -- throws --> CERR["row ERROR (msg cut to 1900 chars)"]
-  COK --> P2
-  CERR --> P2
-  P2 -- no --> TIERC["emit 4 static NO PUBLIC SALE PRICE rows; end"]
-  NOTE["Gap: comps failure is log-only. Coverage re-pulls independently so its status can disagree with comps. No retry or backoff anywhere."]
-  LOG -.-> NOTE
+sequenceDiagram
+    autonumber
+    participant GH as GitHub Actions
+    participant J as weekly.ts
+    participant E as Sync engine
+    participant C as County sources
+    participant N as Notion
+
+    GH->>J: mode weekly or dry-run
+    J->>N: read every comps and coverage row
+    J->>J: rebuild first-seen dates, baselines, SF cache
+    J->>E: run comps sync, then coverage sync
+    loop each county, pulled once
+        E->>C: request the trailing 365 days
+        C-->>E: sales, or an error
+    end
+    E-->>J: planned saves and removals
+    alt dry-run
+        J-->>GH: print the plan, write nothing
+    else weekly
+        loop each county
+            J->>N: save every sale
+            J->>N: remove regrouped rows if every save worked
+        end
+        J->>N: save coverage rows
+        J-->>GH: exit 0, or exit 1 on failure
+    end
 ```
+<!-- diagram-verified: 2026-12-22 -->
+
+## 3. From county record to comp
+
+Source: [`02_data_flow.mmd`](02_data_flow.mmd). Franklin OH, Hamilton OH and Baltimore County MD screen government or exempt parties in their adapters.
+
+```mermaid
+flowchart TB
+    PULL["Adapter pull<br/>trailing 365 days"]:::code --> ROLL["rollUp<br/>parcels into one sale"]:::code
+    PULL -.->|"government or exempt,<br/>where screened"| OUT1["Excluded"]:::stop
+    ROLL --> CAP{"150,000 SF<br/>or more?"}:::gate
+    CAP -->|yes| OUT2["Out of scope"]:::stop
+    CAP -->|"no, or SF unknown"| CLS["classify<br/>set flags"]:::code
+    CLS --> CLEAN{"Price and SF real,<br/>no blocking flag?"}:::gate
+    CLEAN -->|yes| PSF["Compute price per SF"]:::code
+    CLEAN -->|no| BLANK["Leave price per SF blank"]:::code
+    PSF --> COMPS[("Comps<br/>saved by upsert key")]:::store
+    BLANK --> COMPS
+    PSF -->|"except RATIO-REVIEW"| MED["County median"]:::code
+    MED --> COV[("Coverage")]:::store
+
+    classDef code fill:#1f5fa8,stroke:#388bfd,color:#ffffff
+    classDef store fill:#1a7f64,stroke:#2ea98a,color:#ffffff
+    classDef gate fill:#9a5b00,stroke:#d29922,color:#ffffff
+    classDef stop fill:#b62324,stroke:#f85149,color:#ffffff
+```
+<!-- diagram-verified: 2026-12-22 -->
+
+## 4. Statuses and failures
+
+Source: [`03_cycle_state_and_failures.mmd`](03_cycle_state_and_failures.mmd). This decides each county's coverage status, and whether the run passes. On a same-day rerun, a failed county that was saved earlier that day shows `WARN`, but the run still fails.
+
+```mermaid
+flowchart TB
+    P{"County pull"}:::gate
+    P -->|"source retired"| UNAV["SOURCE UNAVAILABLE<br/>run can still pass"]:::ext
+    P -->|degraded| SKIP["WARN<br/>no comps saved"]:::gate
+    P -->|complete| SAVE{"All rows saved, removals<br/>within the limit?"}:::gate
+    P -->|failed| ERR["ERROR<br/>run fails"]:::stop
+    SAVE -->|no| ERR
+    SAVE -->|yes| NOTE{"Adapter raised<br/>a warning?"}:::gate
+    NOTE -->|yes| WARN["WARN<br/>comps saved"]:::gate
+    NOTE -->|no| OK["OK"]:::store
+
+    classDef store fill:#1a7f64,stroke:#2ea98a,color:#ffffff
+    classDef ext fill:#57606a,stroke:#8b949e,color:#ffffff
+    classDef gate fill:#9a5b00,stroke:#d29922,color:#ffffff
+    classDef stop fill:#b62324,stroke:#f85149,color:#ffffff
+```
+<!-- diagram-verified: 2026-12-22 -->
