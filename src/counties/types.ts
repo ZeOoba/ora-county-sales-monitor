@@ -7,6 +7,8 @@ export type SfCache = Record<string, [number, string]>;
 /** Optional per-pull inputs from the sync (state that outlives one execute chain). */
 export interface PullContext {
   sfCache?: SfCache;
+  /** `Source` text of the county's saved comps that have a price (GitHub job only). Polk skips those deeds. */
+  pricedSources?: string[];
 }
 
 export interface PullMeta {
@@ -28,5 +30,7 @@ export interface CountyAdapter {
   market: string;
   /** Adapter publishes deed numbers, so a regroup can retire stale rows (planRegroup). */
   deedGroups?: boolean;
+  /** ISO date the adapter moved to its present source. Coverage rows before it never count as the county's baseline. */
+  sourceSince?: string;
   pull(windowStart: string, wait: Waiter, ctx?: PullContext): Promise<{ rows: ParcelSale[]; meta: PullMeta }>;
 }

@@ -31,7 +31,7 @@ fields; checks 1 and 2 read the newest row of any status.
 |---|---|---|
 | Baltimore Co MD | **150 days** [PROPOSED, confirm] | README: `TRADATE` lags recording by 4+ months; an expected lag must never alarm |
 | Franklin OH | **45 days** [PROPOSED, confirm] | README: Transfer file lags the GIS layer ~1 month |
-| Polk IA | **45 days** [PROPOSED, confirm] | No lag documented; same as Franklin pending data |
+| Polk IA | **45 days** [PROPOSED, confirm] | County GIS deed table since 2026-12-22, normally days old; the adapter itself warns at 45 days countywide |
 
 The three allowances are proposals, not facts from the repo: Gabriel/Cowork should confirm them
 against the last 6 months of coverage rows before this is registered (the task's first run should

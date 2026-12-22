@@ -10,7 +10,7 @@
 
 **Refusals.** An empty or duplicate-keyed comps database stops the job: it would re-baseline every county. Creates are never retried after a timeout or 5xx (a row could be doubled); the next run repairs the gap.
 
-**Statuses.** As before, plus `SOURCE UNAVAILABLE` (Polk, whose export the county retired). The run exits 1 on any other county error or failed write.
+**Statuses.** As before. The run exits 1 on any county error or failed write. (Until 2026-12-22 a retired source was reported as `SOURCE UNAVAILABLE` and the run still passed. That exception existed for Polk and was removed when Polk moved to the county GIS: a dead source is now always `ERROR`.)
 
 **Logs are public.** Print counts, county names, HTTP status and Notion error codes only. Never row values, Notion error messages or pull error text. The database IDs are secrets because the runner prints variables.
 

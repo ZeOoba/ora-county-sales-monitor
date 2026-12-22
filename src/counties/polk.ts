@@ -1,145 +1,245 @@
-import { getText, num, parseCsv, str } from "../http.js";
+import { arcgisQuery, arcgisQueryPost, num, str, type Waiter } from "../http.js";
 import type { ParcelSale } from "../rules.js";
+import { dropGovernmentSales } from "./exempt.js";
 import type { CountyAdapter } from "./types.js";
 
 /**
- * Polk County IA — assessor commercial sales export + commercial inventory export
- * (county-endpoints.md, verified 2026-06-09; both re-verified live 2026-10-01).
+ * Polk County IA (Des Moines) — recorded transfers from the county GIS, probed live 2026-12-22. NO SALE PRICES.
  *
- *  - One sales row per deed; `gps` lists every geoparcel in a multi-parcel sale. SF is rolled up by
- *    summing inventory `gross_area` across `gps`. If any member is missing from the current inventory
- *    snapshot (retired IDs after combination), SF is treated as unknown — never a partial sum.
- *  - `quality` (Iowa DOR sale-validity class) is the primary non-arm's-length signal.
- *  - `instrument = Contract` → CONTRACT-SALE.
+ * The assessor's commercial sales and inventory CSV exports were retired in November 2026. The assessor's new site
+ * refuses automated requests (HTTP 403; do not work around it), and none of the county's open GIS services has a sale price.
+ * So this adapter reports transfers with `price: null`, and says so in `source` and in the coverage notes. Under the
+ * doctrine a missing price is NONARMS, so every Polk row carries that flag: here it means "price unknown".
+ *
+ *  - DEEDS (Auditor table 147, one row per parcel): recording date, book, page and instrument number of the LAST deed
+ *    and the LAST contract. A parcel deeded twice in the window shows once (G7). Dates are recording timestamps.
+ *  - POINTS (assessor attributes, one row per parcel): title holder, contract buyer, address, occupancy code, building
+ *    area, assessed value.
+ *  - `occupancy` is the assessor's number, but the layer's own `occdescr` is decoded with the wrong lookup table
+ *    (hotels read "Cold Storage Facility", churches read "Stable"). Never read or publish it: see OCCUPANCY.
+ *  - One transaction per recorded instrument. Parcels on it come from the shared book and page. If any improved member
+ *    has no building area, SF is unknown, never a partial sum.
+ *  - Parcel IDs are the 14-digit district/parcel number, as in the rows saved from the retired export.
  */
-const SALES = "https://web.assess.co.polk.ia.us/info/web/exports/comm/sales/polk/POLKCOUNTY.csv";
-const INVENTORY = "https://web.assess.co.polk.ia.us/info/web/exports/comm/inven/polk/POLKCOUNTY.csv";
-
-// Industrial occupancy codes (county-sales-monitor step 2). Excluded by design: 47 Warehouse Mini
-// (self-storage), 37 Auto Repair. Not in the ratified list (flagged for review, not added): 25D Flex,
-// 46A Warehouse Cold Storage.
-const OCCUPANCY = new Set(["46", "25C", "20A", "48", "44", "20B"]);
-
-// DOR quality classes that denote a non-market transfer. Classes that are assessment-usability
-// codes (Vacant Building, Dual Classification, Change in Classification, Partial Assessment, ...)
-// are stored raw but do not by themselves flag NONARMS; the price and ratio tests still run.
-const NONARMS_QUALITY = [
-  /^landlord to tenant/i,
-  /^exchange, trade, gift, estate/i,
-  /^no consideration/i,
-  /^family/i,
-  /^partial interest/i,
-  /^corporate merger/i,
-  /^foreclosure/i,
-  /^quit claim/i,
-  /^under 10000/i,
-  /^adjoining/i,
-  /^prior year contract/i,
-];
-const EXEMPT_QUALITY = /^government or exempt/i;
+const DEEDS = "https://gis4.polkcountyiowa.gov/server/rest/services/Auditor/Auditor_Export/FeatureServer/147";
+const POINTS = "https://gis4.polkcountyiowa.gov/server/rest/services/All_Polk_Point/MapServer/107";
 
 /**
- * Since 2026-11-29 both export URLs redirect to the county's landing page with HTTP 200 (the old assessor host was
- * retired; the replacement site is behind a bot check). Say so, rather than parsing HTML into "schema drift".
+ * Assessor occupancy code -> meaning, checked 2026-12-22 against the 64 industrial sales saved from the retired export
+ * (old codes 46, 25C, 20A, 48, 20B; 62 parcels still exist). Deeds recorded 2025-12-22..2026-07-24 that were such a
+ * sale: 54 5 of 5, 31 22 of 34, 32 5 of 10, 109 13 of 29 (why the rest were not in the export is not known). Left out: 21 office (2 of
+ * 58), bare land (4 of 86) and every other code (0). So a few old "Office & Warehouse" parcels (25C) are now missed.
  */
-async function getExport(label: string, url: string, wait: () => Promise<void>): Promise<Record<string, string>[]> {
-  const text = await getText(url, wait, "latin1", 120_000);
-  if (/^\s*<(!doctype|html)/i.test(text)) {
-    throw new Error(`Polk ${label} export unavailable: the county URL returned a web page, not CSV — ${url}`);
+export const OCCUPANCY: Record<number, string> = {
+  31: "Warehouse",
+  32: "Warehouse (small)",
+  54: "Industrial",
+  109: "Warehouse or office-warehouse",
+};
+
+const PAGE = 2000;
+const BATCH = 200;
+/** Far below a normal pull (about 17,900 transfers a year; about 2,300 industrial parcels). Less means a broken source. */
+const MIN_TRANSFERS = 1000;
+const MIN_INDUSTRIAL = 300;
+/** The feed is normally days old. The retired export sat frozen for months unnoticed, so say so when this one stops. */
+const STALE_DAYS = 45;
+
+const DEED_FIELDS =
+  "ParcelNumber,AlternateParcel,LastDeededDate,LastDeededBook,LastDeededPage,LastDeededInstrumentNumber," +
+  "LastContractDate,LastContractBook,LastContractPage,LastContractInstrumentNumber";
+const POINT_FIELDS = "gp,address,titlehold,contractby,occupancy,bldg_area,class,total_full";
+
+type Attrs = Record<string, unknown>;
+
+/** One recorded instrument and the parcels whose last deed (or contract) it is. */
+interface Recording {
+  kind: "Deed" | "Contract";
+  date: string;
+  book: string;
+  page: string;
+  number: string;
+  parcels: { gp: string; dp: string }[];
+}
+
+const isoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** Group the per-parcel deed rows into recorded instruments dated windowStart..today. */
+export function recordings(rows: Attrs[], windowStart: string, today: string): { list: Recording[]; future: number } {
+  const byKey = new Map<string, Recording>();
+  let future = 0;
+  for (const r of rows) {
+    const gp = str(r.ParcelNumber);
+    if (!gp) continue;
+    for (const kind of ["Deed", "Contract"] as const) {
+      const col = kind === "Deed" ? "LastDeeded" : "LastContract";
+      const ms = num(r[`${col}Date`]);
+      if (ms === null) continue;
+      const date = isoDay(ms);
+      if (date < windowStart) continue;
+      if (date > today) {
+        future++;
+        continue;
+      }
+      const [book, page, number] = [str(r[`${col}Book`]), str(r[`${col}Page`]), str(r[`${col}InstrumentNumber`])];
+      // Without a book and page nothing proves two parcels share an instrument.
+      const key = `${kind}|${date}|${book && page ? `${book}|${page}` : gp}`;
+      const rec = byKey.get(key) ?? { kind, date, book, page, number, parcels: [] };
+      rec.parcels.push({ gp, dp: str(r.AlternateParcel) || gp });
+      byKey.set(key, rec);
+    }
   }
-  return parseCsv(text);
+  return { list: [...byKey.values()], future };
+}
+
+const isIndustrial = (p: Attrs | undefined) =>
+  !!p && (num(p.occupancy) ?? -1) in OCCUPANCY && ["Comm", "Ind"].includes(str(p.class));
+
+/** Building SF of one parcel: 0 for bare land, null when it is improved but the area is not published. */
+function areaOf(p: Attrs | undefined): number | null {
+  if (!p) return null;
+  const sf = num(p.bldg_area);
+  if (sf && sf > 0) return sf;
+  return num(p.occupancy) === null ? 0 : null;
+}
+
+export function buildPolkRows(list: Recording[], points: Map<string, Attrs>): ParcelSale[] {
+  const rows: ParcelSale[] = [];
+  for (const rec of list) {
+    const parcels = [...rec.parcels].sort((a, b) => a.dp.localeCompare(b.dp));
+    const lead = parcels.find((p) => isIndustrial(points.get(p.gp)));
+    if (!lead) continue;
+    const at = points.get(lead.gp)!;
+    const areas = parcels.map((p) => areaOf(points.get(p.gp)));
+    const known = areas.reduce<number>((a, x) => a + (x ?? 0), 0);
+    const complete = areas.every((x) => x !== null);
+    const sf = complete && known > 0 ? known : null;
+    const values = parcels.map((p) => num(points.get(p.gp)?.total_full));
+    const code = num(at.occupancy)!;
+    const holder = str(at.titlehold);
+    rows.push({
+      parcelId: lead.dp,
+      address: str(at.address) || "(no site address)",
+      saleDate: rec.date,
+      price: null,
+      bldgSf: sf,
+      capSf: known > 0 ? known : null,
+      assessed: values.every((v) => v !== null) ? values.reduce<number>((a, v) => a + v!, 0) || null : null,
+      buyer: (rec.kind === "Contract" ? str(at.contractby) : holder) || "not published",
+      seller: "not published",
+      useCode: String(code),
+      useDescription: OCCUPANCY[code],
+      validityCode: "",
+      instrument: rec.kind,
+      conveyNumber: rec.number || undefined,
+      memberParcels: parcels.map((p) => p.dp),
+      memberSfComplete: complete,
+      sfSource: sf === null ? "none" : parcels.length > 1 ? "CAMA extract (summed)" : "CAMA extract",
+      source:
+        `Polk IA county GIS, last recorded ${rec.kind.toLowerCase()} (book ${rec.book || "n/a"} pg ${rec.page || "n/a"}); ` +
+        "SALE PRICE NOT PUBLISHED; sale date = recording date; buyer = current holder of record",
+    });
+  }
+  return rows;
+}
+
+/** Name the source in every failure, so the coverage row says what died. */
+async function source<T>(label: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (e) {
+    throw new Error(`Polk ${label} source failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/** "book|page" of each saved comp that has a price: the retired export's rows and these both quote it in Source. */
+export function pricedDeeds(sources: string[] = []): Set<string> {
+  return new Set(sources.map((s) => /\(book (\S+) pg (\S+)\)/.exec(s)).filter((m) => m !== null).map((m) => `${m[1]}|${m[2]}`));
+}
+
+async function pointsFor(gps: string[], wait: Waiter): Promise<Attrs[]> {
+  const out: Attrs[] = [];
+  for (let i = 0; i < gps.length; i += BATCH) {
+    const ids = gps.slice(i, i + BATCH).map((g) => `'${g.replace(/'/g, "")}'`);
+    out.push(
+      ...(
+        await arcgisQueryPost(
+          POINTS,
+          { where: `gp IN (${ids.join(",")})`, outFields: POINT_FIELDS, returnGeometry: "false" },
+          wait,
+        )
+      ).map((f) => f.attributes),
+    );
+  }
+  return out;
 }
 
 export const polk: CountyAdapter = {
   county: "Polk",
   state: "IA",
   market: "Des Moines IA",
-  async pull(windowStart, wait) {
-    const sales = await getExport("sales", SALES, wait);
-    if (!sales.length || !("sale_date" in sales[0]) || !("gps" in sales[0])) {
-      throw new Error("Polk sales CSV schema drift: expected sale_date / gps columns");
-    }
-    const inScope = sales.filter(
-      (s) => str(s.sale_date) >= windowStart && OCCUPANCY.has(str(s.occupancy)),
+  deedGroups: true,
+  sourceSince: "2026-12-22",
+  async pull(windowStart, wait, ctx) {
+    const today = isoDay(Date.now());
+    const deeds = await source("deed", () =>
+      arcgisQuery(
+        DEEDS,
+        {
+          where: `LastDeededDate >= DATE '${windowStart}' OR LastContractDate >= DATE '${windowStart}'`,
+          outFields: DEED_FIELDS,
+          orderByFields: "OBJECTID",
+        },
+        wait,
+        PAGE,
+      ),
     );
-    let maxEntry: string | null = null;
-    for (const s of sales) {
-      const e = str(s.initial_entry_date);
-      if (e && (!maxEntry || e > maxEntry)) maxEntry = e;
+    if (deeds.length < MIN_TRANSFERS) {
+      throw new Error(`Polk deed source failed: only ${deeds.length} transfers countywide since ${windowStart}, expected thousands`);
+    }
+    const industrial = await source("parcel", () =>
+      arcgisQuery(
+        POINTS,
+        {
+          where: `occupancy IN (${Object.keys(OCCUPANCY).join(",")}) AND class IN ('Comm','Ind')`,
+          outFields: POINT_FIELDS,
+          orderByFields: "uid",
+        },
+        wait,
+        PAGE,
+      ),
+    );
+    if (industrial.length < MIN_INDUSTRIAL) {
+      throw new Error(`Polk parcel source failed: only ${industrial.length} industrial parcels, expected over a thousand`);
     }
 
-    const exempt = inScope.filter((s) => EXEMPT_QUALITY.test(str(s.quality)));
-    const kept = inScope.filter((s) => !EXEMPT_QUALITY.test(str(s.quality)));
+    const { list, future } = recordings(deeds, windowStart, today);
+    const points = new Map(industrial.map((p) => [str(p.gp), p]));
+    const industrialDeeds = list.filter((r) => r.parcels.some((p) => isIndustrial(points.get(p.gp))));
+    // A deed already saved with its price stays as it is: a second, unpriced row for it would be a duplicate.
+    const priced = pricedDeeds(ctx?.pricedSources);
+    const inScope = industrialDeeds.filter((r) => !priced.has(`${r.book}|${r.page}`));
+    const others = [...new Set(inScope.flatMap((r) => r.parcels.map((p) => p.gp)))].filter((g) => !points.has(g));
+    for (const p of await source("parcel", () => pointsFor(others, wait))) points.set(str(p.gp), p);
 
-    const needInventory = kept.some((s) => str(s.gps).includes(","));
-    const inv = new Map<string, { sf: number | null; total: number | null }>();
-    if (needInventory) {
-      for (const r of await getExport("inventory", INVENTORY, wait)) {
-        inv.set(str(r.gp), { sf: num(r.gross_area), total: num(r.total_full) });
-      }
-      if (inv.size < 1000) throw new Error(`Polk inventory CSV looks truncated (${inv.size} rows)`);
-    }
-
-    const rows: ParcelSale[] = [];
-    let maxSale: string | null = null;
-    let incomplete = 0;
-    for (const s of kept) {
-      const saleDate = str(s.sale_date).slice(0, 10);
-      if (!maxSale || saleDate > maxSale) maxSale = saleDate;
-      const members = str(s.gps)
-        .split(",")
-        .map((g) => g.trim())
-        .filter(Boolean);
-      const multi = members.length > 1;
-      let sf: number | null;
-      let assessed: number | null;
-      let complete = true;
-      if (multi) {
-        const hits = members.map((g) => inv.get(g));
-        complete = hits.every((h) => h && h.sf !== null);
-        if (!complete) incomplete++;
-        sf = complete ? hits.reduce((a, h) => a + (h!.sf ?? 0), 0) : null;
-        assessed = hits.every((h) => h && h.total !== null) ? hits.reduce((a, h) => a + (h!.total ?? 0), 0) : null;
-      } else {
-        const g = num(s.gross_area);
-        sf = g && g > 0 ? g : null;
-        assessed = num(s.total_full);
-      }
-      const quality = str(s.quality);
-      rows.push({
-        parcelId: str(s.dp),
-        address: str(s.address) || "(no site address)",
-        saleDate,
-        price: num(s.price),
-        bldgSf: sf,
-        assessed,
-        buyer: str(s.buyer) || "not published",
-        seller: str(s.seller) || "not published",
-        useCode: str(s.occupancy),
-        useDescription: str(s.occupancy_descr),
-        validityCode: quality,
-        nonArmsSignal: NONARMS_QUALITY.some((re) => re.test(quality)),
-        instrument: str(s.instrument),
-        memberParcels: multi ? members : [str(s.gp)],
-        memberSfComplete: complete,
-        sfSource: sf === null ? "none" : multi ? "CAMA extract (summed)" : "CAMA extract",
-        source: `Polk IA assessor comm/sales POLKCOUNTY.csv (book ${str(s.book)} pg ${str(s.pg)})`,
-        entryDate: str(s.initial_entry_date) || undefined,
-      });
-    }
+    const { kept, excludedSales } = dropGovernmentSales(buildPolkRows(inScope, points));
+    const newest = (xs: { date?: string; saleDate?: string }[]) =>
+      xs.reduce<string | null>((m, x) => ((x.date ?? x.saleDate)! > (m ?? "") ? (x.date ?? x.saleDate)! : m), null);
+    const newestRecorded = newest(list);
+    const stale = !newestRecorded || (Date.parse(today) - Date.parse(newestRecorded)) / 86_400_000 > STALE_DAYS;
+    const notes = [
+      "NO SALE PRICES: Polk publishes none since November 2026. These are recorded transfers with the price blank, so every row is NONARMS (price unknown, not proof of a non-market sale) and none has a $/SF.",
+      "Sale Date is the recording date; Buyer is the current holder of record; no seller is published.",
+      `${excludedSales} government/public-institution transfer(s) excluded.`,
+      `Newest recording countywide: ${newestRecorded ?? "none"}.`,
+    ];
+    const already = industrialDeeds.length - inScope.length;
+    if (already) notes.push(`${already} transfer(s) already saved with a price from the retired assessor export; not repeated.`);
+    if (future) notes.push(`${future} parcel(s) with a future recording date skipped.`);
+    if (stale) notes.push(`WARN: no recording in the last ${STALE_DAYS} days; the county feed looks frozen.`);
     return {
-      rows,
-      meta: {
-        rawCount: inScope.length,
-        maxSaleDate: maxSale,
-        maxEntryDate: maxEntry,
-        notes: [
-          `${exempt.length} government/exempt sale(s) excluded.`,
-          `${incomplete} multi-parcel sale(s) with incomplete inventory join (SF left unknown).`,
-          `Newest county entry date in export: ${maxEntry ?? "n/a"}.`,
-        ],
-        warn: false,
-      },
+      rows: kept,
+      meta: { rawCount: industrialDeeds.length, maxSaleDate: newest(kept), maxEntryDate: newestRecorded, notes, warn: stale },
     };
   },
 };

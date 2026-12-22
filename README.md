@@ -140,7 +140,7 @@ Suspect sales are flagged, not dropped. Price per SF is blank unless the price a
 | Baltimore County MD | Statewide property layer, plus county owner names | Published | No seller published; sale dates lag by 4 months or more |
 | Cook IL | Assessor open data | Published by valuation group | Buyer and seller published; sale dates lag by about 3 months |
 | Marion, Hamilton, Boone, Hendricks, Johnson, Hancock IN | One statewide sales-disclosure file | Not published | Only sales with a disclosed price are kept |
-| Polk IA | None since November 2026 | n/a | The county retired its export; reported as `SOURCE UNAVAILABLE` |
+| Polk IA | County GIS: Auditor deed table, plus assessor parcel points | Published | **No sale prices.** Recorded transfers only; every row is `NONARMS` with a blank price |
 
 Warren OH, Johnson KS, Platte MO and Kent MI publish no usable sale prices. Each still gets a `NO PUBLIC SALE PRICE` coverage row on every run, so the gap stays visible.
 
@@ -168,25 +168,23 @@ The rules come from the `county-sales-monitor` skill. Change the skill first, th
 ```mermaid
 flowchart TB
     P{"County pull"}:::gate
-    P -->|"source retired"| UNAV["SOURCE UNAVAILABLE<br/>run can still pass"]:::ext
     P -->|degraded| SKIP["WARN<br/>no comps saved"]:::gate
     P -->|complete| SAVE{"All rows saved, removals<br/>within the limit?"}:::gate
-    P -->|failed| ERR["ERROR<br/>run fails"]:::stop
+    P -->|"failed, or source dead"| ERR["ERROR<br/>run fails"]:::stop
     SAVE -->|no| ERR
     SAVE -->|yes| NOTE{"Adapter raised<br/>a warning?"}:::gate
     NOTE -->|yes| WARN["WARN<br/>comps saved"]:::gate
     NOTE -->|no| OK["OK"]:::store
 
     classDef store fill:#1a7f64,stroke:#2ea98a,color:#ffffff
-    classDef ext fill:#57606a,stroke:#8b949e,color:#ffffff
     classDef gate fill:#9a5b00,stroke:#d29922,color:#ffffff
     classDef stop fill:#b62324,stroke:#f85149,color:#ffffff
 ```
 <!-- diagram-verified: 2026-12-22 -->
 
-**Colour key:** green good · amber check or warning · red failed · grey source gone.
+**Colour key:** green good · amber check or warning · red failed.
 
-A failed pull never stops the other counties, and that county's existing rows stay as they were. The run exits with an error if any county ends in `ERROR` or any save fails, and the next run repairs the gap. A same-day rerun that saves nothing for a county keeps the good coverage row from earlier that day. If a county that was saved earlier that day fails on a rerun, its row shows `WARN` instead of `ERROR`, but the run still fails.
+A failed pull never stops the other counties, and that county's existing rows stay as they were. A source that is retired, redirected or empty is a failed pull, never a zero-sales result. The run exits with an error if any county ends in `ERROR` or any save fails, and the next run repairs the gap. A same-day rerun that saves nothing for a county keeps the good coverage row from earlier that day. If a county that was saved earlier that day fails on a rerun, its row shows `WARN` instead of `ERROR`, but the run still fails.
 
 To finish inside GitHub's 60-minute job limit, the run starts no new comps save after 35 minutes and no new coverage save after 50.
 
@@ -273,6 +271,13 @@ The job sends no email. A separate task outside this repo reads the databases.
   - Building size appears only when every building on the deed is valued and every valuation group lies wholly inside the deed.
   - The assessed value column holds the Assessor's market value.
   - Government buyers are not screened beyond the building-class filter.
+- **Polk IA**
+  - No public source has sale prices since the assessor retired its exports in November 2026, so the price and price per SF are always blank. `NONARMS` on a Polk row means "price unknown", not "proven non-market".
+  - The sale date is the recording date, the buyer is the current holder of record, and no seller is published.
+  - The county keeps only the last deed and last contract of each parcel, so a parcel deeded twice in the window appears once.
+  - Deeds already saved with a price from the retired export are matched by book and page and not repeated.
+  - The county's own text for its occupancy codes is wrong on this layer. The adapter uses a checked code list instead.
+  - Coverage shows `WARN` when nothing has been recorded countywide for 45 days.
 - **Indiana counties**
   - A filer can withhold the price. Withheld sales are counted in the coverage notes and never saved as comps.
   - Coverage shows `WARN` when a county's newest filing is more than 45 days old, when filing lines are malformed, or when the current year's file is missing.
