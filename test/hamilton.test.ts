@@ -174,6 +174,8 @@ function stubCagis(opts: { failBuildings?: boolean } = {}) {
         features: [
           { attributes: rec({ PARCELID: "A", SALDAT: serialDaysAgo(10), SALAMT: 900000 }) },
           { attributes: rec({ PARCELID: "B", SALDAT: serialDaysAgo(40), SALAMT: 600000, ADDRNO: "9" }) },
+          // Unpriced transfers: enough rows for the pull to look like a whole county, none needing a footprint.
+          ...Array.from({ length: 60 }, (_, i) => ({ attributes: rec({ PARCELID: `F${i}`, SALDAT: serialDaysAgo(50), SALAMT: 0 }) })),
         ],
       });
     }

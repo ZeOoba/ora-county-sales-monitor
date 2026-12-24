@@ -25,7 +25,7 @@ export interface TransferLoad {
   folderDate: string;
   folderUrl: string;
   entries: string[];
-  /** Newer folders passed over because their Tab-Delimited.zip carries no Transfer*.txt (date + reason). */
+  /** Newer folders passed over: no Transfer*.txt in the zip, or no folder for the new year yet (date + reason). */
   skippedFolders: string[];
   rowsScanned: number;
   badLines: number;
@@ -58,12 +58,22 @@ export async function loadFranklinTransfers(
   // The auditor sometimes posts a partial off-cycle folder (2026-11-06: Excel.zip, Tab-Delimited.zip holding only
   // TaxDetail.txt, TaxDetail.xlsx). Walk folders newest-first and use the first whose zip really holds Transfer*.txt.
   const folders: { date: string; url: string }[] = [];
+  const skippedFolders: string[] = [];
   for (const y of [year, year - 1]) {
-    folders.push(...taxAccountingFolders(await getText(`${AUDITOR_ROOT}/${y}/`, wait)));
+    let listing: string;
+    try {
+      listing = await getText(`${AUDITOR_ROOT}/${y}/`, wait);
+    } catch (err) {
+      // The new year's folder answers 404 until the auditor first posts to it (seen 2026-12-24 for 2027). Only that is
+      // tolerated. It is listed as passed over, so staleTransferAlert warns if the new year's files never appear.
+      if (y !== year || !/^HTTP 404 /.test((err as Error).message)) throw err;
+      skippedFolders.push(`${y} (no folder posted yet)`);
+      continue;
+    }
+    folders.push(...taxAccountingFolders(listing));
     if (folders.length >= MAX_FOLDERS) break;
   }
   if (!folders.length) throw new Error("no Tax Accounting folder found in the auditor's current or prior year listing");
-  const skippedFolders: string[] = [];
   let folder: { date: string; url: string } | null = null;
   let zipUrl = "";
   let entries: ReturnType<typeof parseZipDirectory> extends Map<string, infer E> ? E[] : never = [];

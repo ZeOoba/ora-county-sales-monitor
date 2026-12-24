@@ -1,4 +1,4 @@
-import { arcgisQuery, num, str } from "../http.js";
+import { arcgisQuery, num, requireRows, str } from "../http.js";
 import type { ParcelSale } from "../rules.js";
 import { enrichFranklin, staleTransferAlert } from "../transfer.js";
 import { loadFranklinTransfers } from "../transferFetch.js";
@@ -20,6 +20,9 @@ import type { CountyAdapter } from "./types.js";
 const LAYER =
   "https://gis.franklincountyohio.gov/hosting/rest/services/ParcelFeatures/Parcel_Features/MapServer/0";
 
+/** Normal is about 220 industrial sales a year (217 on 2026-12-24). */
+const MIN_SALES = 40;
+
 export const franklin: CountyAdapter = {
   county: "Franklin",
   state: "OH",
@@ -37,6 +40,7 @@ export const franklin: CountyAdapter = {
       wait,
       2000,
     );
+    requireRows(attrs.length, MIN_SALES, "Franklin");
     const rows: ParcelSale[] = [];
     let maxSale: string | null = null;
     for (const a of attrs) {

@@ -1,4 +1,4 @@
-import type { Waiter } from "../http.js";
+import { requireRows, type Waiter } from "../http.js";
 import {
   CONTACT_FIELDS,
   DISC_FIELDS,
@@ -50,6 +50,9 @@ const CLUSTER = [
 const WANTED = new Set(CLUSTER.map((c) => c.id));
 const keep = (sdfId: string) => WANTED.has(sdfId.slice(1, 3));
 const todayIso = () => new Date().toISOString().slice(0, 10);
+
+/** All six counties together: normal is well over 100 a year. Checked as a total, since a small county can have none. */
+const MIN_SALES = 25;
 
 interface SdfLoad {
   data: SdfData;
@@ -182,6 +185,7 @@ function loadIndiana(windowStart: string, today: string, wait: Waiter): Promise<
         notes.push(`SDF_${y}.zip not published yet; window covered by the prior year only.`);
       }
     }
+    requireRows(industrialIds(data.parcels).size, MIN_SALES, "Indiana (six counties)");
     return { data, years, bytes, rows, kept, badLines, notes };
   })();
   loads.set(key, { at: Date.now(), p });
