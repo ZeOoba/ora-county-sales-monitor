@@ -141,5 +141,6 @@ export async function arcgisQueryPost(
     features?: { attributes: Record<string, unknown>; geometry?: { rings?: number[][][] } }[];
   };
   if (body.error) throw new Error(`ArcGIS error: ${body.error.message ?? JSON.stringify(body.error)} — ${layerUrl}`);
-  return body.features ?? [];
+  if (!Array.isArray(body.features)) throw new Error(`ArcGIS reply has no features list — ${layerUrl}`);
+  return body.features;
 }

@@ -5,7 +5,7 @@ import { baltimore } from "../src/counties/baltimore.js";
 import { franklin } from "../src/counties/franklin.js";
 import { hamilton } from "../src/counties/hamilton.js";
 import { indianaCounties } from "../src/counties/indiana.js";
-import { arcgisQuery } from "../src/http.js";
+import { arcgisQuery, arcgisQueryPost } from "../src/http.js";
 import { isoDaysAgo } from "../src/rules.js";
 import { CONTACT_FIELDS, DISC_FIELDS, PARCEL_FIELDS } from "../src/sdf.js";
 import { loadFranklinTransfers } from "../src/transferFetch.js";
@@ -83,14 +83,16 @@ const franklinSales = (n = parcels.length): Attrs[] =>
   }));
 
 /** Auditor site as of `year`: which listings exist, and the date of the one Tax Accounting folder. */
-function serveFranklin(o: { sales?: Attrs[]; listing: (year: string) => Response }) {
+function serveFranklin(o: { sales?: Attrs[]; listing: (year: string) => Response; root?: () => Response }) {
   serve((url, init) => {
     if (url.includes("Parcel_Features")) return features(o.sales ?? franklinSales());
     if (url.endsWith("Tab-Delimited.zip")) return ranged(TRANSFERS, init);
+    if (url.endsWith("/Outside_User_Files/")) return o.root?.() ?? years("2025", "2026");
     return o.listing(/Outside_User_Files\/(\d{4})\/$/.exec(url)![1]);
   });
 }
 const folder = (date: string) => `<A HREF="/Outside_User_Files/${date.slice(0, 4)}/${date}%20Tax%20Accounting/">x</A>`;
+const years = (...ys: string[]) => new Response(ys.map((y) => `<A HREF="/Outside_User_Files/${y}/">${y}</A>`).join(""));
 const gone = () => new Response("not found", { status: 404, statusText: "Not Found" });
 
 test("Franklin in January: a new-year folder that is not posted yet falls back to the prior year", async () => {
@@ -112,6 +114,14 @@ test("Franklin: only a 404 on the current year is tolerated", async () => {
   await assert.rejects(loadFranklinTransfers(new Set(parcels), wait, now), /HTTP 404/);
 });
 
+test("Franklin: a 404 on a year the auditor does list, or cannot be asked about, never falls back to older deeds", async () => {
+  const listing = (y: string) => (y === "2027" ? gone() : new Response(folder("2026-12-15")));
+  for (const root of [() => years("2026", "2027"), () => new Response("", { status: 503 }), () => new Response("<html>moved</html>")]) {
+    serveFranklin({ listing, root });
+    await assert.rejects(loadFranklinTransfers(new Set(parcels), wait, new Date("2027-01-25T12:00:00Z")), /HTTP (404|503)/);
+  }
+});
+
 test("Franklin: a normal pull emits comps; a lost transfer file holds them back with a WARN", async () => {
   const drop = isoDaysAgo(TODAY, 20);
   serveFranklin({ listing: (y) => new Response(y === drop.slice(0, 4) ? folder(drop) : "") });
@@ -131,6 +141,7 @@ test("Franklin: a normal pull emits comps; a lost transfer file holds them back 
 test("an ArcGIS reply without a features list throws; an empty list is still a valid answer", async () => {
   serve(() => Response.json({}));
   await assert.rejects(arcgisQuery("https://example.test/0", {}, wait, 10), /no features list/);
+  await assert.rejects(arcgisQueryPost("https://example.test/0", {}, wait), /no features list/);
   serve(() => features([]));
   assert.deepEqual(await arcgisQuery("https://example.test/0", {}, wait, 10), []);
 });

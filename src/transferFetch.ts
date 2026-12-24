@@ -65,8 +65,13 @@ export async function loadFranklinTransfers(
       listing = await getText(`${AUDITOR_ROOT}/${y}/`, wait);
     } catch (err) {
       // The new year's folder answers 404 until the auditor first posts to it (seen 2026-12-24 for 2027). Only that is
-      // tolerated. It is listed as passed over, so staleTransferAlert warns if the new year's files never appear.
+      // tolerated, and only when the parent page lists last year but not this one: falling back to older deeds after
+      // this year's were used would split deeds already grouped. It is listed as passed over, so staleTransferAlert
+      // warns if the new year's files never appear.
       if (y !== year || !/^HTTP 404 /.test((err as Error).message)) throw err;
+      const root = await getText(`${AUDITOR_ROOT}/`, wait);
+      const listed = (n: number) => root.includes(`/Outside_User_Files/${n}/`);
+      if (!listed(year - 1) || listed(year)) throw err;
       skippedFolders.push(`${y} (no folder posted yet)`);
       continue;
     }

@@ -35,7 +35,7 @@ Notion Worker (`@notionhq/workers`) that pulls recorded industrial sales for Fra
 - `sourceSince` (`counties/types.ts`): set it when an adapter moves to a new source, and remove the county from `SEED_VERIFIED`. Otherwise the new source's whole backlog is flagged LATE-POSTED.
 - A dead source is always coverage ERROR and a failed run. Do not add a status that lets a retired source pass.
 - Every adapter fails on implausibly few rows (`requireRows`, or the checks in `polk.ts` and `cook.ts`); an ArcGIS reply with no `features` list also throws. Set a new adapter's limit far below a counted normal year.
-- Franklin's auditor folder for a new year answers 404 until its first post. That 404 alone falls back to the prior year (listed as passed over, so the 45-day stale alert covers it).
+- Franklin's auditor folder for a new year answers 404 until its first post. That 404 falls back to the prior year only if the parent page lists last year and not this one (it is listed as passed over, so the 45-day stale alert covers it).
 - `test/migrate.ts` derives its expected deletes and anchor from the live feed; it needs live network and replays every county.
 - Baltimore `TRADATE` lags recording by 4+ months; judge freshness by Coverage `Newest Sale Date`. Owner join warns below 90% match. Polk multi-parcel SF is unknown (SF-INCOMPLETE) if any improved member has no published area, never a partial sum.
 - `.claude/skills` and `.agents/skills` are identical vendored SDK skills; `.examples/` are unused SDK samples; `workers.json` is generated and git-ignored.
