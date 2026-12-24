@@ -114,6 +114,12 @@ test("Franklin: only a 404 on the current year is tolerated", async () => {
   await assert.rejects(loadFranklinTransfers(new Set(parcels), wait, now), /HTTP 404/);
 });
 
+test("Franklin: a new-year page with no Tax Accounting folder is recorded as passed over", async () => {
+  serveFranklin({ listing: (y) => new Response(y === "2027" ? "" : folder("2026-12-15")) });
+  const t = await loadFranklinTransfers(new Set(parcels), wait, new Date("2027-01-25T12:00:00Z"));
+  assert.match(t.skippedFolders.join(), /2027/);
+});
+
 test("Franklin: a 404 on a year the auditor does list, or cannot be asked about, never falls back to older deeds", async () => {
   const listing = (y: string) => (y === "2027" ? gone() : new Response(folder("2026-12-15")));
   for (const root of [() => years("2026", "2027"), () => new Response("", { status: 503 }), () => new Response("<html>moved</html>")]) {

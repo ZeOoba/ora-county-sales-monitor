@@ -75,7 +75,9 @@ export async function loadFranklinTransfers(
       skippedFolders.push(`${y} (no folder posted yet)`);
       continue;
     }
-    folders.push(...taxAccountingFolders(listing));
+    const posted = taxAccountingFolders(listing);
+    if (y === year && !posted.length) skippedFolders.push(`${y} (no Tax Accounting folder posted yet)`);
+    folders.push(...posted);
     if (folders.length >= MAX_FOLDERS) break;
   }
   if (!folders.length) throw new Error("no Tax Accounting folder found in the auditor's current or prior year listing");

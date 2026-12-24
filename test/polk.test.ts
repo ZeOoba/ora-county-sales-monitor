@@ -25,7 +25,7 @@ const point = (gp: string, o: Record<string, unknown> = {}) => ({
 
 type Attrs = Record<string, unknown>;
 /** Fake county service: the deed table, the industrial parcels, and lookups of other parcels by number. */
-function serve(deeds: Attrs[], points: Attrs[], raw: { deeds?: () => Response; points?: () => Response } = {}) {
+function serve(deeds: Attrs[], points: Attrs[], raw: { deeds?: () => Response; points?: () => Response; layers?: Attrs[] } = {}) {
   const answer = (rows: Attrs[], q: URLSearchParams) => {
     const off = Number(q.get("resultOffset") ?? 0);
     const n = Number(q.get("resultRecordCount") ?? rows.length);
@@ -34,6 +34,9 @@ function serve(deeds: Attrs[], points: Attrs[], raw: { deeds?: () => Response; p
   globalThis.fetch = (async (url: string, init?: { body?: string }) => {
     const u = new URL(url);
     if (u.pathname.includes("Auditor_Export")) return raw.deeds?.() ?? answer(deeds, u.searchParams);
+    // The county renumbers this layer (107 on 2026-12-22, 134 on 2026-12-24), so only its name is dependable.
+    if (u.pathname.endsWith("/MapServer")) return Response.json({ layers: raw.layers ?? [{ id: 9, name: "Other" }, { id: 512, name: "All Polk Point" }] });
+    if (!u.pathname.endsWith("/MapServer/512/query")) return Response.json({ error: { message: "Layer not found" } });
     if (raw.points) return raw.points();
     if (!init?.body) return answer(points.filter((p) => (p.occupancy as number) in OCCUPANCY), u.searchParams);
     const q = new URLSearchParams(init.body);
@@ -44,6 +47,11 @@ function serve(deeds: Attrs[], points: Attrs[], raw: { deeds?: () => Response; p
 const filler = (n: number, f: (id: string) => Attrs) => Array.from({ length: n }, (_, i) => f(`F${i}`));
 const bulkDeeds = (date = ago(5)) => filler(2500, (id) => deed(id, date));
 const bulkPoints = () => filler(400, (id) => point(`X${id}`));
+
+test("the parcel layer is found by name, and a missing one fails the county", async () => {
+  serve(bulkDeeds(), bulkPoints(), { layers: [{ id: 107, name: "Something Else" }] });
+  await assert.rejects(polk.pull(START, wait), /Polk parcel source failed: no layer named "All Polk Point"/);
+});
 
 test("a normal pull reports each transfer with no price and says why", async () => {
   serve([...bulkDeeds(), deed("1", ago(20))], [...bulkPoints(), point("1")]);
