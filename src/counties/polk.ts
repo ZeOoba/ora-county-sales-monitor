@@ -1,4 +1,4 @@
-import { arcgisQuery, arcgisQueryPost, num, str, type Waiter } from "../http.js";
+import { arcgisQuery, arcgisQueryPost, getText, num, str, type Waiter } from "../http.js";
 import type { ParcelSale } from "../rules.js";
 import { dropGovernmentSales } from "./exempt.js";
 import type { CountyAdapter } from "./types.js";
@@ -22,7 +22,8 @@ import type { CountyAdapter } from "./types.js";
  *  - Parcel IDs are the 14-digit district/parcel number, as in the rows saved from the retired export.
  */
 const DEEDS = "https://gis4.polkcountyiowa.gov/server/rest/services/Auditor/Auditor_Export/FeatureServer/147";
-const POINTS = "https://gis4.polkcountyiowa.gov/server/rest/services/All_Polk_Point/MapServer/107";
+const POINTS_SERVICE = "https://gis4.polkcountyiowa.gov/server/rest/services/All_Polk_Point/MapServer";
+const POINTS_LAYER = "All Polk Point";
 
 /**
  * Assessor occupancy code -> meaning, checked 2026-12-22 against the 64 industrial sales saved from the retired export
@@ -157,14 +158,22 @@ export function pricedDeeds(sources: string[] = []): Set<string> {
   return new Set(sources.map((s) => /\(book (\S+) pg (\S+)\)/.exec(s)).filter((m) => m !== null).map((m) => `${m[1]}|${m[2]}`));
 }
 
-async function pointsFor(gps: string[], wait: Waiter): Promise<Attrs[]> {
+/** The county renumbers this layer when it republishes (107 on 2026-12-22, 134 on 2026-12-24), so look it up by name. */
+async function pointsLayer(wait: Waiter): Promise<string> {
+  const body = JSON.parse(await getText(`${POINTS_SERVICE}?f=json`, wait)) as { layers?: { id: number; name: string }[] };
+  const layer = body.layers?.find((l) => l.name === POINTS_LAYER);
+  if (!layer) throw new Error(`no layer named "${POINTS_LAYER}" — ${POINTS_SERVICE}`);
+  return `${POINTS_SERVICE}/${layer.id}`;
+}
+
+async function pointsFor(pointsUrl: string, gps: string[], wait: Waiter): Promise<Attrs[]> {
   const out: Attrs[] = [];
   for (let i = 0; i < gps.length; i += BATCH) {
     const ids = gps.slice(i, i + BATCH).map((g) => `'${g.replace(/'/g, "")}'`);
     out.push(
       ...(
         await arcgisQueryPost(
-          POINTS,
+          pointsUrl,
           { where: `gp IN (${ids.join(",")})`, outFields: POINT_FIELDS, returnGeometry: "false" },
           wait,
         )
@@ -197,9 +206,10 @@ export const polk: CountyAdapter = {
     if (deeds.length < MIN_TRANSFERS) {
       throw new Error(`Polk deed source failed: only ${deeds.length} transfers countywide since ${windowStart}, expected thousands`);
     }
+    const pointsUrl = await source("parcel", () => pointsLayer(wait));
     const industrial = await source("parcel", () =>
       arcgisQuery(
-        POINTS,
+        pointsUrl,
         {
           where: `occupancy IN (${Object.keys(OCCUPANCY).join(",")}) AND class IN ('Comm','Ind')`,
           outFields: POINT_FIELDS,
@@ -220,7 +230,7 @@ export const polk: CountyAdapter = {
     const priced = pricedDeeds(ctx?.pricedSources);
     const inScope = industrialDeeds.filter((r) => !priced.has(`${r.book}|${r.page}`));
     const others = [...new Set(inScope.flatMap((r) => r.parcels.map((p) => p.gp)))].filter((g) => !points.has(g));
-    for (const p of await source("parcel", () => pointsFor(others, wait))) points.set(str(p.gp), p);
+    for (const p of await source("parcel", () => pointsFor(pointsUrl, others, wait))) points.set(str(p.gp), p);
 
     const { kept, excludedSales } = dropGovernmentSales(buildPolkRows(inScope, points));
     const newest = (xs: { date?: string; saleDate?: string }[]) =>

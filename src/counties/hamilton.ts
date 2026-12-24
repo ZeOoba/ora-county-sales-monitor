@@ -1,4 +1,4 @@
-import { arcgisQuery, arcgisQueryPost, num, str, type Waiter } from "../http.js";
+import { arcgisQuery, arcgisQueryPost, num, requireRows, str, type Waiter } from "../http.js";
 import { NOMINAL_PRICE, type ParcelSale } from "../rules.js";
 import { dropGovernmentSales } from "./exempt.js";
 import type { CountyAdapter, SfCache } from "./types.js";
@@ -318,6 +318,9 @@ export function buildHamiltonRows(
   return { rows, maxSale };
 }
 
+/** Normal is about 260 industrial sales a year (264 on 2026-12-24). */
+const MIN_SALES = 50;
+
 export const hamilton: CountyAdapter = {
   county: "Hamilton",
   state: "OH",
@@ -334,6 +337,7 @@ export const hamilton: CountyAdapter = {
       wait,
       2000,
     );
+    requireRows(attrs.length, MIN_SALES, "Hamilton OH");
     const today = new Date().toISOString().slice(0, 10);
     // Footprint join only for priced, improved, readable-date rows: nominal/$0 transfers and bare land never get a $/SF.
     // Newest sales first, so a join cut short by the time budget leaves the oldest comps for the next cycle.

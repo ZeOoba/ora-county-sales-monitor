@@ -38,12 +38,18 @@ export async function arcgisQuery(
       exceededTransferLimit?: boolean;
     };
     if (body.error) throw new Error(`ArcGIS error: ${body.error.message ?? JSON.stringify(body.error)} — ${layerUrl}`);
-    const feats = body.features ?? [];
+    if (!Array.isArray(body.features)) throw new Error(`ArcGIS reply has no features list — ${layerUrl}`);
+    const feats = body.features;
     out.push(...feats.map((f) => f.attributes));
     if (feats.length < pageSize && !body.exceededTransferLimit) break;
     if (offset > 50_000) throw new Error(`Paging runaway on ${layerUrl}`);
   }
   return out;
+}
+
+/** Far fewer rows than any normal year means a broken or retired source, never a quiet county: fail the pull. */
+export function requireRows(count: number, min: number, source: string): void {
+  if (count < min) throw new Error(`${source} sale source failed: only ${count} industrial sales, expected at least ${min}`);
 }
 
 /** Socrata SODA query with $offset paging. Callers must pass a stable $order. Throws on an error body. */
@@ -135,5 +141,6 @@ export async function arcgisQueryPost(
     features?: { attributes: Record<string, unknown>; geometry?: { rings?: number[][][] } }[];
   };
   if (body.error) throw new Error(`ArcGIS error: ${body.error.message ?? JSON.stringify(body.error)} — ${layerUrl}`);
-  return body.features ?? [];
+  if (!Array.isArray(body.features)) throw new Error(`ArcGIS reply has no features list — ${layerUrl}`);
+  return body.features;
 }

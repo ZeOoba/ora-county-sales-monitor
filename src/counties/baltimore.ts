@@ -1,4 +1,4 @@
-import { arcgisQuery, num, str } from "../http.js";
+import { arcgisQuery, num, requireRows, str } from "../http.js";
 import type { ParcelSale } from "../rules.js";
 import type { CountyAdapter } from "./types.js";
 
@@ -19,6 +19,9 @@ const COUNTY_LAYER = "https://bcgis.baltimorecountymd.gov/arcgis/rest/services/P
 // Excluded by design: 53000 Mini-Storage, 54000 Truck Terminal, 56000 Tank Farm, 57000 Cement.
 const CIUSE = ["50000", "50710", "51000", "52000", "55000"];
 
+/** Normal is about 40 industrial sales a year (41 on 2026-12-24). */
+const MIN_SALES = 8;
+
 export const baltimore: CountyAdapter = {
   county: "Baltimore County",
   state: "MD",
@@ -35,6 +38,8 @@ export const baltimore: CountyAdapter = {
       wait,
       2000,
     );
+
+    requireRows(attrs.length, MIN_SALES, "Baltimore County");
 
     // Government / exempt parties are the only exclusion tier (skill step 3).
     const taxable = attrs.filter((a) => !str(a.EXCLASS));
